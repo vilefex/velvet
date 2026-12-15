@@ -64,7 +64,24 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX history_read_at ON history (read_at);
     "#,
+    // v2: per-title translator choice + alternative translations of a chapter
+    r#"
+    ALTER TABLE manga ADD COLUMN translator TEXT;
+    ALTER TABLE chapter ADD COLUMN alt INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
+
+/// SQL predicate (alias `c` = chapter row) selecting the chapters that are shown
+/// for a title: the chosen translator's chapters, or - when none is chosen (or the
+/// choice no longer matches anything) - the source's default list, i.e. every
+/// chapter that is not an alternative translation of another one.
+const VISIBLE: &str = "(CASE
+    WHEN (SELECT translator FROM manga WHERE id = c.manga_id) IS NULL
+      OR NOT EXISTS (SELECT 1 FROM chapter x WHERE x.manga_id = c.manga_id
+                     AND x.scanlator = (SELECT translator FROM manga WHERE id = c.manga_id))
+    THEN c.alt = 0
+    ELSE c.scanlator = (SELECT translator FROM manga WHERE id = c.manga_id)
+  END)";
 
 pub struct Database {
     conn: Mutex<Connection>,
@@ -143,7 +160,7 @@ impl Database {
         let conn = self.lock();
         conn.query_row(
             "SELECT id, source_id, url, title, author, artist, description, genres, status,
-                    cover_url, favorite, date_added, last_update
+                    cover_url, favorite, date_added, last_update, translator
              FROM manga WHERE id = ?1",
             params![id],
             manga_from_row,
@@ -180,16 +197,18 @@ impl Database {
 
     pub fn library(&self, category: Option<i64>) -> Result<Vec<LibraryManga>> {
         let conn = self.lock();
-        let sql = "SELECT m.id, m.source_id, m.title, m.cover_url, m.last_update,
-                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id = m.id AND c.read = 0),
-                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id = m.id),
+        let sql = format!(
+            "SELECT m.id, m.source_id, m.title, m.cover_url, m.last_update,
+                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id = m.id AND c.read = 0 AND {VISIBLE}),
+                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id = m.id AND {VISIBLE}),
                 COALESCE((SELECT MAX(h.read_at) FROM history h
                           JOIN chapter c ON c.id = h.chapter_id WHERE c.manga_id = m.id), 0)
              FROM manga m
              WHERE m.favorite = 1
                AND (?1 IS NULL OR m.id IN (SELECT manga_id FROM manga_category WHERE category_id = ?1))
-             ORDER BY m.title COLLATE NOCASE";
-        let mut stmt = conn.prepare(sql)?;
+             ORDER BY m.title COLLATE NOCASE"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![category], |r| {
                 Ok(LibraryManga {
@@ -227,7 +246,7 @@ impl Database {
             if existed {
                 tx.execute(
                     "UPDATE chapter SET name = ?3, number = ?4, scanlator = ?5,
-                        date_upload = ?6, source_order = ?7
+                        date_upload = ?6, source_order = ?7, alt = ?8
                      WHERE manga_id = ?1 AND url = ?2",
                     params![
                         manga_id,
@@ -236,16 +255,29 @@ impl Database {
                         ch.number,
                         ch.scanlator,
                         ch.date_upload,
-                        order as i64
+                        order as i64,
+                        ch.alt as i64
                     ],
                 )?;
             } else {
                 tx.execute(
-                    "INSERT INTO chapter (manga_id, url, name, number, scanlator, date_upload, date_fetch, source_order)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![manga_id, ch.url, ch.name, ch.number, ch.scanlator, ch.date_upload, now, order as i64],
+                    "INSERT INTO chapter (manga_id, url, name, number, scanlator, date_upload, date_fetch, source_order, alt)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        manga_id,
+                        ch.url,
+                        ch.name,
+                        ch.number,
+                        ch.scanlator,
+                        ch.date_upload,
+                        now,
+                        order as i64,
+                        ch.alt as i64
+                    ],
                 )?;
-                new_count += 1;
+                if !ch.alt {
+                    new_count += 1;
+                }
             }
         }
         if !remote.is_empty() {
@@ -269,14 +301,43 @@ impl Database {
 
     pub fn chapters(&self, manga_id: i64) -> Result<Vec<StoredChapter>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, manga_id, url, name, number, scanlator, date_upload, read, bookmark, last_page_read
-             FROM chapter WHERE manga_id = ?1 ORDER BY source_order ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT c.id, c.manga_id, c.url, c.name, c.number, c.scanlator, c.date_upload, c.read, c.bookmark, c.last_page_read
+             FROM chapter c WHERE c.manga_id = ?1 AND {VISIBLE} ORDER BY c.source_order ASC"
+        ))?;
         let rows = stmt
             .query_map(params![manga_id], chapter_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Translators that have at least one stored chapter, most chapters first.
+    pub fn translators(&self, manga_id: i64) -> Result<Vec<TranslatorInfo>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT scanlator, COUNT(*) FROM chapter
+             WHERE manga_id = ?1 AND scanlator IS NOT NULL AND scanlator != ''
+             GROUP BY scanlator ORDER BY COUNT(*) DESC, scanlator COLLATE NOCASE",
+        )?;
+        let rows = stmt
+            .query_map(params![manga_id], |r| {
+                Ok(TranslatorInfo {
+                    name: r.get(0)?,
+                    chapter_count: r.get::<_, i64>(1)? as u32,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Picks the translator whose chapters are listed (`None` = source default).
+    pub fn set_translator(&self, manga_id: i64, translator: Option<&str>) -> Result<()> {
+        let translator = translator.map(str::trim).filter(|t| !t.is_empty());
+        self.lock().execute(
+            "UPDATE manga SET translator = ?2 WHERE id = ?1",
+            params![manga_id, translator],
+        )?;
+        Ok(())
     }
 
     pub fn get_chapter(&self, id: i64) -> Result<StoredChapter> {
@@ -365,7 +426,10 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT c.id, m.id, m.title, m.cover_url, c.name, c.read, c.date_fetch
              FROM chapter c JOIN manga m ON m.id = c.manga_id
-             WHERE m.favorite = 1 AND c.date_fetch > m.date_added
+             WHERE m.favorite = 1 AND c.date_fetch > m.date_added AND (CASE
+                WHEN m.translator IS NULL
+                  OR NOT EXISTS (SELECT 1 FROM chapter x WHERE x.manga_id = m.id AND x.scanlator = m.translator)
+                THEN c.alt = 0 ELSE c.scanlator = m.translator END)
              ORDER BY c.date_fetch DESC, c.date_upload DESC, c.source_order ASC LIMIT ?1",
         )?;
         let rows = stmt
@@ -463,6 +527,7 @@ fn manga_from_row(r: &Row<'_>) -> rusqlite::Result<StoredManga> {
         favorite: r.get::<_, i64>(10)? != 0,
         date_added: r.get(11)?,
         last_update: r.get(12)?,
+        translator: r.get(13)?,
     })
 }
 
@@ -501,6 +566,7 @@ mod tests {
             number: n as f64,
             scanlator: None,
             date_upload: 0,
+            alt: false,
         }
     }
 
@@ -559,5 +625,41 @@ mod tests {
         assert_eq!(db.library(None).unwrap().len(), 2);
         db.delete_category(cat).unwrap();
         assert_eq!(db.library(Some(cat)).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn translator_selection_filters_chapters() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.upsert_manga(&manga("/m/1", "One")).unwrap();
+        let with = |n: u32, team: &str, alt: bool| ChapterInfo {
+            url: format!("/c/{n}/{team}"),
+            scanlator: Some(team.into()),
+            alt,
+            ..chapter(n)
+        };
+        let remote = [
+            with(2, "A", false),
+            with(2, "B", true),
+            with(1, "A", false),
+            with(1, "B", true),
+            with(0, "B", true),
+        ];
+        // `new` counts only primary chapters
+        assert_eq!(db.sync_chapters(id, &remote, 100).unwrap(), 2);
+        // default list: no alternatives
+        assert_eq!(db.chapters(id).unwrap().len(), 2);
+        let t = db.translators(id).unwrap();
+        assert_eq!((t[0].name.as_str(), t[0].chapter_count), ("B", 3));
+        // picking B lists B's chapters only
+        db.set_translator(id, Some("B")).unwrap();
+        let list = db.chapters(id).unwrap();
+        assert_eq!(list.len(), 3);
+        assert!(list.iter().all(|c| c.scanlator.as_deref() == Some("B")));
+        assert_eq!(db.get_manga(id).unwrap().translator.as_deref(), Some("B"));
+        // a stale choice falls back to the default list
+        db.set_translator(id, Some("Gone")).unwrap();
+        assert_eq!(db.chapters(id).unwrap().len(), 2);
+        db.set_translator(id, None).unwrap();
+        assert_eq!(db.chapters(id).unwrap().len(), 2);
     }
 }

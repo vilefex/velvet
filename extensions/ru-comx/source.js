@@ -1,5 +1,8 @@
-// COM-X (Russian comics) - DLE engine. If the site shows its "guard" challenge, open it once in a browser.
-var BASE = "https://com-x.life";
+// COM-X (Russian comics) - DLE engine. The site sits behind a browser "guard" (/_c?t=...): when it
+// shows up, the app offers "Open browser"; solve it once and the trust cookie is reused.
+// Paths are relative, so the mirrors below are interchangeable (the first one that answers wins).
+var MIRRORS = ["https://com-x.life", "https://ru.com-x.life"];
+var BASE = MIRRORS[0];
 
 function abs(u) {
   if (!u) return null;
@@ -10,18 +13,36 @@ function abs(u) {
 function path(u) { return u.replace(/^https?:\/\/[^\/]+/, ""); }
 function img(n) { return abs(n.attrs["data-src"] || n.attrs.src); }
 
+function verifyError(origin) {
+  return new Error("COM-X: сайт требует проверку браузера (DLE guard). Пройдите её один раз и повторите. [[verify:" + origin + "/]]");
+}
+
+// The guard redirects to "/_c?t=..." and serves the challenge page with HTTP 404, which used to
+// surface as a bare "HTTP 404". The path check has to allow a query string.
+function isGuard(res) {
+  return /^https?:\/\/[^\/]+\/_c([\/?#]|$)/.test(res.url || "");
+}
+
 function request(url, form) {
-  var req = { url: url };
-  if (form) {
-    req.method = "POST";
-    req.headers = { "Content-Type": "application/x-www-form-urlencoded" };
-    req.body = Object.keys(form).map(function (k) { return k + "=" + encodeURIComponent(form[k]); }).join("&");
+  var lastErr = null;
+  for (var i = 0; i < MIRRORS.length; i++) {
+    var origin = MIRRORS[i];
+    var req = { url: origin + url };
+    if (form) {
+      req.method = "POST";
+      req.headers = { "Content-Type": "application/x-www-form-urlencoded" };
+      req.body = Object.keys(form).map(function (k) { return k + "=" + encodeURIComponent(form[k]); }).join("&");
+    }
+    var res;
+    try { res = velvet.fetch(req); } catch (e) { lastErr = e; continue; } // unreachable mirror: try the next one
+    if (isGuard(res)) { if (!lastErr || lastErr.message.indexOf("[[verify:") < 0) lastErr = verifyError(origin); continue; }
+    if (res.status === 403) throw new Error("Контент недоступен (403). Возможно, нужна авторизация");
+    if (res.status >= 500) { lastErr = new Error("COM-X: HTTP " + res.status); continue; }
+    if (res.status >= 400) throw new Error("COM-X: HTTP " + res.status);
+    BASE = origin;
+    return res.body;
   }
-  var res = velvet.fetch(req);
-  if (/^https?:\/\/[^\/]+\/_c(\/|$)/.test(res.url || "")) throw new Error("COM-X: защита сайта (DLE guard). Откройте сайт в браузере и повторите");
-  if (res.status === 403) throw new Error("Контент недоступен (403). Возможно, нужна авторизация");
-  if (res.status >= 400) throw new Error("COM-X: HTTP " + res.status);
-  return res.body;
+  throw lastErr || new Error("COM-X: сайт недоступен");
 }
 
 function localTitle(t) { return t.replace(" / ", " | ").split(" | ").pop().trim(); }
@@ -40,7 +61,7 @@ function parseList(body, page) {
 }
 
 function catalog(sortBy, page) {
-  var url = BASE + "/comix-read/" + (page > 1 ? "page/" + page + "/" : "");
+  var url = "/comix-read/" + (page > 1 ? "page/" + page + "/" : "");
   return parseList(request(url, { dlenewssortby: sortBy, dledirection: "desc",
     set_new_sort: "dle_sort_cat_1", set_direction_sort: "dle_direction_cat_1" }), page);
 }
@@ -48,7 +69,7 @@ function catalog(sortBy, page) {
 function popularManga(page) { return catalog("rating", page); }
 function latestUpdates(page) { return catalog("editdate", page); }
 function searchManga(args) {
-  return parseList(request(BASE + "/search/" + encodeURIComponent(args.query) + "/page/" + args.page + "/"), args.page);
+  return parseList(request("/search/" + encodeURIComponent(args.query) + "/page/" + args.page + "/"), args.page);
 }
 
 function listItem(body, label) {
@@ -65,7 +86,7 @@ function listItem(body, label) {
 }
 
 function mangaDetails(url) {
-  var body = request(BASE + url);
+  var body = request(url);
   var h1 = velvet.select(body, "header.page__header h1")[0];
   var poster = velvet.select(body, "div.page__poster img")[0];
   var desc = velvet.select(body, "div.page__text")[0];
@@ -115,7 +136,7 @@ function parseDate(s) {
 }
 
 function chapterList(url) {
-  var body = request(BASE + url);
+  var body = request(url);
   if (body.indexOf("не имеют доступа") >= 0) throw new Error("Авторизуйтесь для просмотра контента");
   var data = pageData(body, false);
   return (data.chapters || []).map(function (c) {
@@ -124,7 +145,7 @@ function chapterList(url) {
 }
 
 function pageList(chapterUrl) {
-  var body = request(BASE + chapterUrl);
+  var body = request(chapterUrl);
   if (body.indexOf("Выпуск был удален по требованию правообладателя") >= 0) throw new Error("Лицензировано");
   var data = pageData(body, true);
   var host = data.host;

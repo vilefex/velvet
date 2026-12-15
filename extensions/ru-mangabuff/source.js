@@ -9,8 +9,18 @@ function abs(u) {
 }
 function path(u) { return u.replace(/^https?:\/\/[^\/]+/, ""); }
 
+function verifyError(msg) { return new Error("MangaBuff: " + msg + " [[verify:" + BASE + "/]]"); }
+
+function guarded(res) {
+  var b = res.body || "";
+  return /ddos-guard|__ddg|cf-chl|Just a moment|Checking your browser/i.test(b.substring(0, 4000)) && b.indexOf("cards__item") < 0 && b.indexOf("chapters__item") < 0;
+}
+
 function get(url) {
   var res = velvet.fetch(url);
+  var geo = (res.body || "").indexOf("restricted access from your current IP") >= 0;
+  if (geo) throw new Error("MangaBuff: доступ с вашего IP закрыт (гео-блокировка DDoS-Guard). Нужен российский IP/VPN");
+  if (res.status === 403 || res.status === 503 || guarded(res)) throw verifyError("сайт требует проверку браузера (DDoS-Guard)");
   if (res.status === 404) throw new Error("Контент недоступен (404). Возможно, нужна авторизация на сайте");
   if (res.status >= 400) throw new Error("MangaBuff: HTTP " + res.status);
   return res;
@@ -25,6 +35,10 @@ function cards(body) {
     var slug = p.replace(/\/+$/, "").split("/").pop();
     return { url: p, title: name.text, cover_url: BASE + "/img/manga/posters/" + slug + ".jpg" };
   }).filter(Boolean);
+  // A 200 page without any card list is an anti-bot interstitial, not an empty catalogue.
+  if (!mangas.length && velvet.select(body, ".cards").length === 0 && !/Ничего не найдено|не найдено/i.test(body)) {
+    throw verifyError("каталог не получен (страница-заглушка антибота)");
+  }
   var next = velvet.select(body, ".pagination .pagination__button a").some(function (a) { return a.text.indexOf("Вперёд") >= 0; });
   return { mangas: mangas, has_next: next };
 }
@@ -88,10 +102,9 @@ function chapterList(url) {
     try {
       var id = velvet.select(res.body, ".manga")[0].attrs["data-id"];
       var token = velvet.select(res.body, "meta[name='csrf-token']")[0].attrs.content;
-      var cookie = (res.headers["set-cookie"] || "").split(/,(?=\s*[^;,]+=)/).map(function (c) { return c.split(";")[0].trim(); }).join("; ");
       var more = velvet.fetch({ url: BASE + "/chapters/load", method: "POST", headers: {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-CSRF-TOKEN": token,
-        "X-Requested-With": "XMLHttpRequest", "Cookie": cookie, "Referer": BASE + url },
+        "X-Requested-With": "XMLHttpRequest", "Referer": BASE + url },
         body: "manga_id=" + encodeURIComponent(id) });
       if (more.status < 400) out = out.concat(chapterNodes(JSON.parse(more.body).content));
     } catch (e) { velvet.log("MangaBuff: older chapters not loaded: " + e); }

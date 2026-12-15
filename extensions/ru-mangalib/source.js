@@ -1,27 +1,48 @@
 // MangaLib (Russian) - LibGroup JSON API. Anonymous access: 18+ and paid chapters are skipped.
-var API = "https://api.cdnlibs.org";
+//
+// Translators: a chapter can exist in several "branches" (one per translator team). All open
+// branches are listed; the site's default branch is the default entry, the others are marked
+// `alt` and can be picked in the app (title page -> Translator).
+var APIS = ["https://api.cdnlibs.org", "https://api.mangalib.me", "https://api.cdnrulib.link", "https://api2.mangalib.me"];
 var SITE = "https://mangalib.me";
 var SITE_ID = 1;
-var IMG_SERVER = "compress"; // "main" | "secondary" | "compress"
+var IMG_SERVERS = ["compress", "main", "secondary", "download"]; // tried in this order
 
+var HEADERS = { "Accept": "application/json", "Site-Id": String(SITE_ID), "Referer": SITE + "/", "Origin": SITE };
+
+// The API lives on several domains and some of them are blocked in some regions (403 DDoS-Guard,
+// 5xx, timeouts), so every domain is tried before giving up.
 function api(path) {
-  var res = velvet.fetch({ url: API + path, headers: {
-    "Accept": "application/json", "Site-Id": String(SITE_ID),
-    "Referer": SITE + "/", "Origin": SITE } });
-  if (res.status === 419 || res.status === 401) throw new Error("MangaLib: нужна авторизация (HTTP " + res.status + ")");
-  if (res.status >= 400) throw new Error("MangaLib: HTTP " + res.status);
-  return JSON.parse(res.body);
+  var lastErr = null;
+  for (var i = 0; i < APIS.length; i++) {
+    var res;
+    try { res = velvet.fetch({ url: APIS[i] + path, headers: HEADERS }); } catch (e) { lastErr = e; continue; }
+    if (res.status === 419 || res.status === 401) throw new Error("MangaLib: нужна авторизация (HTTP " + res.status + ")");
+    if (res.status === 404) throw new Error("MangaLib: не найдено (404)");
+    var ok = res.status < 400 && res.body && res.body.charAt(0) === "{";
+    if (!ok) { lastErr = new Error("MangaLib: HTTP " + res.status + " (" + APIS[i].replace("https://", "") + ")"); continue; }
+    return JSON.parse(res.body);
+  }
+  throw lastErr || new Error("MangaLib: API недоступен");
 }
 
 function title(m) { return m.rus_name || m.name || m.eng_name || m.slug_url; }
 
 function toManga(m) {
-  return { url: m.slug_url, title: title(m), cover_url: m.cover ? m.cover.default : null };
+  var c = m.cover;
+  return { url: m.slug_url, title: title(m), cover_url: c ? (c.default || c.md || c.thumbnail || null) : null };
 }
 
 function listing(path) {
   var j = api(path);
-  return { mangas: (j.data || []).map(toManga), has_next: !!(j.meta && j.meta.has_next_page) };
+  var list = j.data || [];
+  var meta = j.meta || {};
+  var more;
+  if (typeof meta.has_next_page === "boolean") more = meta.has_next_page;           // simple pagination
+  else if (j.links && j.links.next) more = true;                                    // Laravel links
+  else if (meta.last_page) more = (meta.current_page || 1) < meta.last_page;
+  else more = list.length >= (meta.per_page || 60);                                // last resort: a full page
+  return { mangas: list.map(toManga), has_next: more };
 }
 
 function popularManga(page) { return listing("/api/manga?site_id[]=" + SITE_ID + "&page=" + page); }
@@ -71,42 +92,82 @@ function mangaDetails(slug) {
   return out;
 }
 
-function chapterList(slug) {
-  var list = api("/api/manga/" + slug + "/chapters").data || [];
-  var out = [];
-  list.forEach(function (c) {
-    var b = (c.branches || [])[0];
-    if (!b) return;
-    if (b.restricted_view && b.restricted_view.is_open === false) return; // paid
-    var team = b.teams && b.teams[0] ? b.teams[0].name : (b.user ? b.user.username : null);
-    var n = "Том " + c.volume + ". Глава " + c.number + (c.name ? " - " + c.name : "");
-    out.push({
-      url: slug + "/chapter?" + (b.branch_id ? "branch_id=" + b.branch_id + "&" : "") +
-        "volume=" + encodeURIComponent(c.volume) + "&number=" + encodeURIComponent(c.number),
-      name: n,
-      number: parseFloat(c.number),
-      scanlator: team,
-      date_upload: Date.parse(b.created_at) || 0
-    });
-  });
-  return out.reverse(); // API is oldest-first
+function isOpen(b) { return !(b.restricted_view && b.restricted_view.is_open === false); } // false = paid
+
+function teamName(b) {
+  var t = (b.teams || []).map(function (x) { return x.name; }).filter(Boolean).join(", ");
+  return t || (b.user ? b.user.username : null) || null;
 }
 
-function imageServer() {
+function chapterList(slug) {
+  var list = api("/api/manga/" + slug + "/chapters").data || [];
+
+  // the site's default translator ("branch") when a title has several
+  var branched = list.some(function (c) { return (c.branches || []).length > 1; });
+  var defaultBranch = null;
+  if (branched) {
+    try {
+      var br = api("/api/branches/" + slug.split("-")[0]).data || [];
+      if (br.length) defaultBranch = br[0].id;
+    } catch (e) { /* fall back to the first branch of each chapter */ }
+  }
+
+  var groups = [];
+  list.forEach(function (c) {
+    var open = (c.branches || []).filter(isOpen);
+    if (!open.length) return;
+    // default entry: the site's default branch if it translated this chapter, else the first open one
+    var primary = open.filter(function (b) { return defaultBranch !== null && b.branch_id === defaultBranch; })[0] || open[0];
+    var ordered = [primary].concat(open.filter(function (b) { return b !== primary; }));
+    var n = "Том " + c.volume + ". Глава " + c.number + (c.name ? " - " + c.name : "");
+    groups.push(ordered.map(function (b, i) {
+      return {
+        url: slug + "/chapter?" + (b.branch_id ? "branch_id=" + b.branch_id + "&" : "") +
+          "volume=" + encodeURIComponent(c.volume) + "&number=" + encodeURIComponent(c.number),
+        name: n,
+        number: parseFloat(c.number),
+        scanlator: teamName(b),
+        date_upload: Date.parse(b.created_at) || 0,
+        alt: i > 0
+      };
+    }));
+  });
+  groups.reverse(); // the API is oldest-first, the app wants newest-first
+  return [].concat.apply([], groups);
+}
+
+function imageServers() {
   var d = api("/api/constants?fields[]=imageServers").data;
   var servers = (d.imageServers || []).filter(function (s) {
     var ids = s.site_ids;
     var arr = Array.isArray(ids) ? ids : Object.keys(ids || {}).map(function (k) { return ids[k]; });
     return arr.indexOf(SITE_ID) >= 0;
   });
-  var pick = servers.filter(function (s) { return s.id === IMG_SERVER; })[0] || servers[0];
-  if (!pick) throw new Error("MangaLib: не удалось получить сервер изображений");
-  return pick.url.replace(/\/$/, "");
+  var ordered = [];
+  IMG_SERVERS.forEach(function (id) {
+    servers.forEach(function (s) { if (s.id === id) ordered.push(s.url.replace(/\/$/, "")); });
+  });
+  servers.forEach(function (s) { var u = s.url.replace(/\/$/, ""); if (ordered.indexOf(u) < 0) ordered.push(u); });
+  if (!ordered.length) throw new Error("MangaLib: не удалось получить сервер изображений");
+  return ordered;
+}
+
+// First image server that really serves the first page (a server can be unreachable in some regions).
+function pickServer(servers, probePath) {
+  for (var i = 0; i < servers.length; i++) {
+    try {
+      var r = velvet.fetch({ url: servers[i] + probePath, method: "HEAD", headers: { "Referer": SITE + "/", "Accept": "image/*,*/*;q=0.8" } });
+      var len = parseInt((r.headers && r.headers["content-length"]) || "1000", 10);
+      if (r.status >= 200 && r.status < 300 && len > 600) return servers[i];
+    } catch (e) { /* try the next server */ }
+  }
+  return servers[0];
 }
 
 function pageList(chapterUrl) {
   var d = api("/api/manga/" + chapterUrl).data;
-  var server = imageServer();
-  return (d.pages || []).slice().sort(function (a, b) { return a.slug - b.slug; })
-    .map(function (p) { return server + p.url; });
+  var pages = (d.pages || []).slice().sort(function (a, b) { return a.slug - b.slug; });
+  if (!pages.length) return [];
+  var server = pickServer(imageServers(), pages[0].url);
+  return pages.map(function (p) { return server + p.url; });
 }

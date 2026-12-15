@@ -172,6 +172,7 @@ pub fn parse_chapters(html: &str, page_url: &str, rules: &ChapterRules) -> Resul
                 .and_then(|s| extract(el, s))
                 .map(|d| parse_date_ms(&d))
                 .unwrap_or(0),
+            alt: false,
         });
     }
     Ok(out)

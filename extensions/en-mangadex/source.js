@@ -70,6 +70,7 @@ function mangaDetails(id) {
 
 function chapterList(id) {
   var out = [];
+  var seen = {}; // one chapter per (volume, number): the rest are other groups' translations
   var offset = 0, limit = 500, total = 1;
   while (offset < total && offset < 10000) {
     var j = getJson(API + "/manga/" + id + "/feed?limit=" + limit + "&offset=" + offset +
@@ -83,12 +84,16 @@ function chapterList(id) {
       var num = a.chapter ? parseFloat(a.chapter) : -1;
       var name = (a.volume ? "Vol. " + a.volume + " " : "") +
         (a.chapter ? "Ch. " + a.chapter : "Oneshot") + (a.title ? " - " + a.title : "");
+      var key = a.chapter ? (a.volume || "") + "|" + a.chapter : "id|" + c.id;
+      var alt = !!seen[key];
+      seen[key] = true;
       out.push({
         url: c.id,
         name: name,
         number: isNaN(num) ? -1 : num,
         scanlator: group && group.attributes ? group.attributes.name : null,
-        date_upload: Date.parse(a.publishAt) || 0
+        date_upload: Date.parse(a.publishAt) || 0,
+        alt: alt
       });
     });
     offset += limit;

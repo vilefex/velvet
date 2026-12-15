@@ -113,6 +113,27 @@ impl VelvetCore {
         self.db.chapters(manga_id)
     }
 
+    /// Hands a cookie obtained in the in-app browser to the HTTP client.
+    pub fn add_cookie(&self, url: String, cookie: String) -> Result<()> {
+        self.http.add_cookie(&url, &cookie)
+    }
+
+    /// The `User-Agent` the HTTP client sends (the in-app browser must use the same one,
+    /// anti-bot clearance cookies are bound to it).
+    pub fn user_agent(&self) -> String {
+        net::USER_AGENT.to_string()
+    }
+
+    /// Translators that have chapters for this title (most chapters first).
+    pub fn translators(&self, manga_id: i64) -> Result<Vec<TranslatorInfo>> {
+        self.db.translators(manga_id)
+    }
+
+    /// Chooses whose chapters are listed for a title; `None` restores the source default.
+    pub fn set_translator(&self, manga_id: i64, translator: Option<String>) -> Result<()> {
+        self.db.set_translator(manga_id, translator.as_deref())
+    }
+
     pub fn chapter(&self, chapter_id: i64) -> Result<StoredChapter> {
         self.db.get_chapter(chapter_id)
     }

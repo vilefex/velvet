@@ -94,6 +94,7 @@ final class SourceViewController: CoverGridViewController, UISearchBarDelegate {
                 isLoading = false
                 hasNext = false
                 showMessage(mangas.isEmpty ? "Failed to load.\n\(error.localizedDescriptionForUser)\n\nPull down to retry." : nil)
+                if mangas.isEmpty, error.verifyURL != nil { showError(error, title: "Verification needed") }
                 collectionView.refreshControl = retryControl()
             }
         }

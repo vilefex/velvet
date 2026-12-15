@@ -8,14 +8,42 @@ enum Theme {
 extension UIViewController {
     func showError(_ error: Error, title: String = "Something went wrong") {
         let alert = UIAlertController(title: title, message: error.localizedDescriptionForUser, preferredStyle: .alert)
+        if let url = error.verifyURL {
+            // The site sits behind an anti-bot check that only a real browser can pass.
+            alert.addAction(UIAlertAction(title: "Open browser", style: .default) { [weak self] _ in
+                self?.presentWebVerify(url)
+            })
+        }
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         present(alert, animated: true)
+    }
+
+    /// Opens the in-app browser so the user can pass a site's anti-bot check once.
+    func presentWebVerify(_ url: URL) {
+        let nav = UINavigationController(rootViewController: WebVerifyViewController(url: url))
+        nav.modalPresentationStyle = .pageSheet
+        present(nav, animated: true)
     }
 }
 
 extension Error {
-    /// UniFFI flat errors carry their message as an associated value.
+    /// The message without the `[[verify:URL]]` marker extensions append for anti-bot pages.
     var localizedDescriptionForUser: String {
+        rawUserMessage
+            .replacingOccurrences(of: "\\s*\\[\\[verify:[^\\]]*\\]\\]", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Set when an extension asked for a browser check (`[[verify:https://site/]]`).
+    var verifyURL: URL? {
+        let text = rawUserMessage
+        guard let start = text.range(of: "[[verify:"),
+              let end = text.range(of: "]]", range: start.upperBound..<text.endIndex) else { return nil }
+        return URL(string: String(text[start.upperBound..<end.lowerBound]))
+    }
+
+    /// UniFFI flat errors carry their message as an associated value.
+    private var rawUserMessage: String {
         if let e = self as? VelvetError {
             switch e {
             case .Network(let m), .Parse(let m), .Database(let m), .Extension(let m), .NotFound(let m), .Io(let m):

@@ -13,7 +13,7 @@ crate-type = ["staticlib", "lib"]
 [dependencies]
 uniffi = { version = "0.28", features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "gzip", "brotli", "deflate", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 scraper = "0.20"
 serde = { version = "1", features = ["derive"] }

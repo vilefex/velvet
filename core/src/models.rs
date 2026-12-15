@@ -81,6 +81,11 @@ pub struct ChapterInfo {
     /// Unix epoch, milliseconds. `0` when unknown.
     #[serde(default)]
     pub date_upload: i64,
+    /// `true` for an alternative translation of a chapter that is already listed
+    /// by another translator. Alternatives are hidden unless that translator is
+    /// picked in the app, so the default list has one entry per chapter.
+    #[serde(default)]
+    pub alt: bool,
 }
 
 fn default_number() -> f64 {
@@ -126,6 +131,15 @@ pub struct StoredManga {
     pub favorite: bool,
     pub date_added: i64,
     pub last_update: i64,
+    /// Translator (scanlator) picked for this title; `None` = the source's default.
+    pub translator: Option<String>,
+}
+
+/// A translator that has chapters for a title, as seen in the stored chapter list.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TranslatorInfo {
+    pub name: String,
+    pub chapter_count: u32,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

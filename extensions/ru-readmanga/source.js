@@ -1,6 +1,8 @@
-// ReadManga (Russian, GroupLe network). Change BASE if the mirror is blocked in your region
-// (e.g. "https://1.readmanga.io"); the site structure is the same.
-var BASE = "https://a.zazaza.me";
+// ReadManga (Russian, GroupLe network). Every URL the app stores is a relative path, so the mirrors
+// below are interchangeable: the first one that answers is used (a mirror that is blocked in your region,
+// e.g. "https://1.readmanga.io", simply falls through to the next one). Put your own mirror first if needed.
+var MIRRORS = ["https://a.zazaza.me", "https://1.readmanga.club", "https://readmanga.live", "https://1.readmanga.io"];
+var BASE = MIRRORS[0];
 var STEP = 50;
 
 function abs(u) {
@@ -10,17 +12,31 @@ function abs(u) {
   return BASE + (u.charAt(0) === "/" ? "" : "/") + u;
 }
 function path(u) { return u.replace(/^https?:\/\/[^\/]+/, ""); }
+function host(u) { var m = /^https?:\/\/([^\/]+)/.exec(u || ""); return m ? m[1] : ""; }
 
-function get(url, json) {
-  var res = velvet.fetch({ url: url, headers: json ? { "Accept": "application/json, text/plain, */*" } : {} });
-  if (res.status === 404) throw new Error("Страница недоступна (404). Возможно, нужна авторизация на сайте");
-  if (res.status >= 400) throw new Error("ReadManga: HTTP " + res.status);
-  if (res.url && res.url.indexOf(BASE) !== 0) throw new Error("ReadManga: перенаправление на " + res.url + " - смените домен (BASE)");
-  return res.body;
+// GET `p` (a path) from the first mirror that serves it. Returns the body and remembers the mirror in BASE.
+function get(p, json) {
+  var firstErr = null;
+  for (var i = 0; i < MIRRORS.length; i++) {
+    var res;
+    try {
+      res = velvet.fetch({ url: MIRRORS[i] + p, headers: json ? { "Accept": "application/json, text/plain, */*" } : {} });
+    } catch (e) { firstErr = firstErr || e; continue; }
+    // redirected to another site/mirror (domain change or a parking page): not usable
+    if (host(res.url) && host(res.url) !== host(MIRRORS[i])) { firstErr = firstErr || new Error("ReadManga: " + MIRRORS[i] + " перенаправляет на " + res.url); continue; }
+    // GroupLe answers some real pages (readers, adult titles before the "mtr" cookie is set) with HTTP 404
+    // but a complete body, so judge by content, not just by status.
+    var page404 = res.status === 404 && /item-row|chapter-link|rm_h\.reader|cr-hero/.test(res.body || "");
+    if ((res.status === 200 && (json || res.body.indexOf("<html") >= 0 || res.body.indexOf("<!DOCTYPE") >= 0)) || page404) { BASE = MIRRORS[i]; return res.body; }
+    var err = res.status === 404 ? new Error("Страница недоступна (404). Возможно, нужна авторизация на сайте")
+      : new Error("ReadManga: HTTP " + res.status + " (" + MIRRORS[i] + ")");
+    firstErr = firstErr || err;
+  }
+  throw firstErr || new Error("ReadManga: ни одно зеркало не отвечает");
 }
 
 function catalog(sort, query, page) {
-  var url = BASE + "/api/catalog/search?offset=" + STEP * (page - 1) + "&sortType=" + sort +
+  var url = "/api/catalog/search?offset=" + STEP * (page - 1) + "&sortType=" + sort +
     (query ? "&q=" + encodeURIComponent(query) : "");
   var j = JSON.parse(get(url, true));
   return {
@@ -38,7 +54,7 @@ function searchManga(args) { return catalog("RATING", args.query, args.page); }
 function one(body, sel) { return velvet.select(body, sel)[0]; }
 
 function mangaDetails(url) {
-  var body = get(BASE + url);
+  var body = get(url);
   var info = {};
   velvet.select(body, ".cr-hero .cr-info-details > *").forEach(function (el) {
     var t = one(el.html, ".cr-info-details-item__title"), v = one(el.html, ".cr-info-details-item__status");
@@ -90,7 +106,7 @@ function ruDate(s) {
 }
 
 function chapterList(url) {
-  var body = get(BASE + url);
+  var body = get(url);
   if (body.indexOf("Запрещена публикация произведения по копирайту") >= 0) throw new Error("Лицензировано - главы удалены по требованию правообладателя");
   var hash = body.match(/user_hash.+'(.+)'/);
   var qs = hash ? "?d=" + hash[1] + "&mtr=true" : "?mtr=true";
@@ -106,15 +122,48 @@ function chapterList(url) {
       url: path(link.attrs.href) + qs,
       name: link.text,
       number: isNaN(num) ? -1 : num,
-      scanlator: (link.attrs.title || "").split(/\s*\(?Переводчик\)?\s*(?:,|$)/).map(function (s) { return s.trim(); }).filter(Boolean).join(", ") || null,
+      scanlator: scanlators(link.attrs.title),
       date_upload: ruDate(dates.length ? dates[dates.length - 1].text : dateCell.text)
+    });
+  });
+  if (!out.length) out = fallbackChapters(body, url, qs);
+  return out;
+}
+
+function scanlators(title) {
+  return (title || "").split(/\s*\(?Переводчик\)?\s*(?:,|$)/).map(function (s) { return s.trim(); }).filter(Boolean).join(", ") || null;
+}
+
+// Layout-independent fallback (some mirrors serve a different table markup): every link that looks like
+// "/<title>/vol<N>/<chapter>" belongs to the chapter list.
+function fallbackChapters(body, url, qs) {
+  var slug = url.replace(/^\/+/, "").split(/[\/?#]/)[0];
+  var re = new RegExp("^(?:https?:\\/\\/[^\\/]+)?\\/" + slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\/(vol\\d+\\/[\\d.]+|ch[\\d.]+)(?:\\?.*)?$");
+  var seen = {}, out = [];
+  var anchors = velvet.select(body, "table a, .chapters a, #chapters-list a");
+  if (!anchors.length) anchors = velvet.select(body, "a");
+  anchors.forEach(function (a) {
+    var href = a.attrs.href || "";
+    var m = re.exec(href);
+    if (!m || /^\s*(Читать|Продолжить)/i.test((a.text || "") + " " + (a.attrs.title || ""))) return;
+    var p = path(href).split("?")[0];
+    if (seen[p]) return;
+    seen[p] = true;
+    var n = /([\d.]+)$/.exec(m[1]);
+    var row = a.html;
+    out.push({
+      url: p + qs,
+      name: (a.text || "").trim() || p.split("/").slice(-2).join(" / "),
+      number: n ? parseFloat(n[1]) : -1,
+      scanlator: scanlators(a.attrs.title),
+      date_upload: ruDate(row)
     });
   });
   return out;
 }
 
 function pageList(chapterUrl) {
-  var body = get(BASE + chapterUrl);
+  var body = get(chapterUrl);
   if (velvet.select(body, "form.purchase-form").length || velvet.select(body, "div.alert").length) {
     throw new Error("Эта глава платная или требует авторизации. Используйте сайт");
   }

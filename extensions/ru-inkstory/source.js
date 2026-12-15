@@ -1,6 +1,7 @@
 // InkStory (Russian) - TanStack Start "server functions" with seroval-encoded payloads.
-// Some pages are served XOR-obfuscated from static.inuko.me (uuid with an "x" at index 14);
-// those need an image-transform hook that the Velvet core does not have yet.
+// Pages are served XOR-obfuscated from static.inuko.me (uuid with an "x" at index 14); the Velvet
+// core de-obfuscates them while downloading (core/src/net.rs). Every translator's upload is listed;
+// the first one per chapter is the default, the others are marked `alt` and are picked in the app.
 var BASE = "https://inkstory.net";
 var SIZE = 40;
 var FN_CATALOGUE = "5e920c6f2538a89f74b8cc297001d862340f690c4684e8ab6c14522960998b2e";
@@ -65,7 +66,7 @@ function serverFn(id, data) {
   var res = velvet.fetch({ url: url, headers: { "Accept": "application/json", "x-tsr-serverFn": "true" } });
   if (res.status >= 400) throw new Error("InkStory: HTTP " + res.status);
   var body = res.body;
-  if (body.charAt(0) !== "{") throw new Error("InkStory: anti-bot check page returned, open the site once in a browser");
+  if (body.charAt(0) !== "{") throw new Error("InkStory: сайт показал проверку Anubis. Пройдите её в браузере и повторите. [[verify:" + BASE + "/]]");
   return serovalResult(JSON.parse(body));
 }
 
@@ -140,25 +141,30 @@ function chapterList(slug) {
   var list = serverFn(FN_CHAPTERS, book.id);
   var order = {};
   (list.branches || []).forEach(function (b, i) { order[b.id] = i; });
-  // one upload per (volume, number): prefer the first branch the site lists
-  var best = {}, keys = [];
+  function rank(c) { return order[c.branchId] === undefined ? 1e9 : order[c.branchId]; }
+  // group the uploads of one (volume, number); the branch the site lists first is the default
+  var groups = {}, keys = [];
   (list.chapters || []).forEach(function (c) {
-    var key = (c.volume === null ? "" : c.volume) + "|" + c.number;
-    var cur = best[key];
-    if (!cur) { best[key] = c; keys.push(key); }
-    else if ((order[c.branchId] === undefined ? 1e9 : order[c.branchId]) < (order[cur.branchId] === undefined ? 1e9 : order[cur.branchId])) best[key] = c;
+    var key = (c.volume === null || c.volume === undefined ? "" : c.volume) + "|" + c.number;
+    if (!groups[key]) { groups[key] = []; keys.push(key); }
+    groups[key].push(c);
   });
-  return keys.map(function (k) {
-    var c = best[k];
-    var name = [c.volume !== null && c.volume !== undefined ? "Том " + fmtNum(c.volume) : "", c.title || ""].join(" ").trim();
-    return {
-      url: c.id,
-      name: name || "Глава " + fmtNum(c.number),
-      number: c.number,
-      scanlator: c.publisherNames || null,
-      date_upload: Date.parse(c.createdAt) || 0
-    };
+  var out = [];
+  keys.forEach(function (k) {
+    var uploads = groups[k].slice().sort(function (a, b) { return rank(a) - rank(b); });
+    uploads.forEach(function (c, i) {
+      var name = [c.volume !== null && c.volume !== undefined ? "Том " + fmtNum(c.volume) : "", c.title || ""].join(" ").trim();
+      out.push({
+        url: c.id,
+        name: name || "Глава " + fmtNum(c.number),
+        number: c.number,
+        scanlator: (c.publisherNames || "").trim() || null,
+        date_upload: Date.parse(c.createdAt) || 0,
+        alt: i > 0
+      });
+    });
   });
+  return out;
 }
 
 function pageList(chapterId) {

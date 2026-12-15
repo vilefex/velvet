@@ -2,7 +2,7 @@
   "id": "ru.inkstory",
   "name": "InkStory",
   "lang": "ru",
-  "version": 1,
+  "version": 2,
   "base_url": "https://inkstory.net",
   "kind": "js",
   "entry": "source.js",

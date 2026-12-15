@@ -11,8 +11,46 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{Result, VelvetError};
 
+/// Default `User-Agent`: a plain mobile Safari. Unknown tokens such as "Velvet/0.1" make
+/// several anti-bot filters (DDoS-Guard, Cloudflare rules) reject the request.
 pub const USER_AGENT: &str =
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1 Velvet/0.1";
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+/// MangaDex (API *and* the cover/page CDN) bounces browser User-Agents to a bot
+/// challenge, so requests to it identify as a plain API client instead.
+pub const API_USER_AGENT: &str = "Velvet/0.1 (+https://github.com/vilefex/velvet)";
+
+const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+const ACCEPT_IMAGE: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+const ACCEPT_LANGUAGE: &str = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7";
+
+/// Hosts that must be contacted with [`API_USER_AGENT`].
+pub fn needs_api_user_agent(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| {
+            h == "mangadex.org"
+                || h.ends_with(".mangadex.org")
+                || h == "mangadex.network"
+                || h.ends_with(".mangadex.network")
+        })
+}
+
+/// InkStory serves its page images XOR-obfuscated with a repeating key; the file
+/// name (a UUID) carries an `x` at index 14 when that is the case.
+const INKSTORY_IMAGE_HOST: &str = "static.inuko.me";
+const INKSTORY_IMAGE_KEY: &[u8] = b"UySkp0BzPhwlvP2V";
+
+pub fn xor_key_for(url: &str) -> Option<&'static [u8]> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.host_str()? != INKSTORY_IMAGE_HOST {
+        return None;
+    }
+    let file = parsed.path_segments()?.next_back()?;
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    (stem.len() == 36 && stem.as_bytes()[14] == b'x').then_some(INKSTORY_IMAGE_KEY)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HttpRequest {
@@ -35,23 +73,47 @@ pub struct HttpResponse {
 
 pub struct HttpClient {
     client: reqwest::Client,
+    jar: std::sync::Arc<reqwest::cookie::Jar>,
     next_slot: Mutex<HashMap<String, Instant>>,
     min_interval: Duration,
 }
 
 impl HttpClient {
     pub fn new(min_interval: Duration) -> Result<Self> {
+        let jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
+        let mut defaults = reqwest::header::HeaderMap::new();
+        defaults.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static(ACCEPT_HTML),
+        );
+        defaults.insert(
+            reqwest::header::ACCEPT_LANGUAGE,
+            reqwest::header::HeaderValue::from_static(ACCEPT_LANGUAGE),
+        );
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
+            .default_headers(defaults)
+            // Anti-bot cookies (DDoS-Guard, Anubis, DLE guard) and CSRF sessions
+            // must survive between the requests of one extension call and the next.
+            .cookie_provider(jar.clone())
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
             .pool_idle_timeout(Duration::from_secs(90))
             .build()?;
         Ok(Self {
             client,
+            jar,
             next_slot: Mutex::new(HashMap::new()),
             min_interval,
         })
+    }
+
+    /// Stores a cookie (`name=value; Domain=...; Path=/`) for `url`. Used to hand the cookies
+    /// obtained in the in-app browser (anti-bot checks) over to the extensions' HTTP client.
+    pub fn add_cookie(&self, url: &str, cookie: &str) -> Result<()> {
+        let parsed = url::Url::parse(url).map_err(|e| VelvetError::Network(e.to_string()))?;
+        self.jar.add_cookie_str(cookie, &parsed);
+        Ok(())
     }
 
     /// Waits until the host is allowed to receive another request.
@@ -87,6 +149,9 @@ impl HttpClient {
         let mut builder = self.client.request(method, &req.url);
         for (k, v) in &req.headers {
             builder = builder.header(k, v);
+        }
+        if needs_api_user_agent(&req.url) && !req.headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+            builder = builder.header(reqwest::header::USER_AGENT, API_USER_AGENT);
         }
         if let Some(body) = req.body {
             builder = builder.body(body);
@@ -130,9 +195,12 @@ impl HttpClient {
     /// Streams a response body to `dest` (written to a temp file, then renamed).
     pub async fn download(&self, url: &str, referer: Option<&str>, dest: &Path) -> Result<()> {
         self.throttle(url).await;
-        let mut builder = self.client.get(url);
+        let mut builder = self.client.get(url).header(reqwest::header::ACCEPT, ACCEPT_IMAGE);
         if let Some(r) = referer {
             builder = builder.header("Referer", r);
+        }
+        if needs_api_user_agent(url) {
+            builder = builder.header(reqwest::header::USER_AGENT, API_USER_AGENT);
         }
         let resp = builder.send().await?;
         if !resp.status().is_success() {
@@ -145,9 +213,22 @@ impl HttpClient {
         let tmp = dest.with_extension("part");
         let mut file = tokio::fs::File::create(&tmp).await?;
         let mut stream = resp.bytes_stream();
+        let xor = xor_key_for(url);
         let result: Result<()> = async {
+            let mut offset = 0usize;
             while let Some(chunk) = stream.next().await {
-                file.write_all(&chunk?).await?;
+                let chunk = chunk?;
+                match xor {
+                    Some(key) => {
+                        let mut buf = chunk.to_vec();
+                        for (i, b) in buf.iter_mut().enumerate() {
+                            *b ^= key[(offset + i) % key.len()];
+                        }
+                        offset += buf.len();
+                        file.write_all(&buf).await?;
+                    }
+                    None => file.write_all(&chunk).await?,
+                }
             }
             file.flush().await?;
             Ok(())
@@ -166,7 +247,11 @@ impl HttpClient {
     /// GET returning raw bytes (used to download extension payloads).
     pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         self.throttle(url).await;
-        let resp = self.client.get(url).send().await?;
+        let mut builder = self.client.get(url);
+        if needs_api_user_agent(url) {
+            builder = builder.header(reqwest::header::USER_AGENT, API_USER_AGENT);
+        }
+        let resp = builder.send().await?;
         if !resp.status().is_success() {
             return Err(VelvetError::Network(format!(
                 "HTTP {} for {}",
@@ -175,5 +260,35 @@ impl HttpClient {
             )));
         }
         Ok(resp.bytes().await?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mangadex_hosts_use_the_api_user_agent() {
+        assert!(needs_api_user_agent(
+            "https://uploads.mangadex.org/covers/a/b.jpg.512.jpg"
+        ));
+        assert!(needs_api_user_agent("https://api.mangadex.org/manga"));
+        assert!(needs_api_user_agent(
+            "https://abc.xyz.mangadex.network:443/data/h/1.png"
+        ));
+        assert!(!needs_api_user_agent("https://mangalib.me/"));
+        assert!(!needs_api_user_agent("https://notmangadex.org/"));
+    }
+
+    #[test]
+    fn inkstory_images_are_detected_and_decoded_with_the_cyclic_key() {
+        let hit = "https://static.inuko.me/chapters/37ec6a2a/dff94600-0c3d-xb6d-965c-e22b3a0a06e0.jpeg";
+        let key = xor_key_for(hit).expect("obfuscated");
+        // the first bytes of a JPEG, obfuscated the way the site does it
+        let plain = [0xffu8, 0xd8, 0xff, 0xdb];
+        let cipher: Vec<u8> = plain.iter().enumerate().map(|(i, b)| b ^ key[i % key.len()]).collect();
+        assert_eq!(cipher, [0xaa, 0xa1, 0xac, 0xb0]);
+        assert!(xor_key_for("https://static.inuko.me/chapters/x/dff94600-0c3d-4b6d-965c-e22b3a0a06e0.jpeg").is_none());
+        assert!(xor_key_for("https://example.org/dff94600-0c3d-xb6d-965c-e22b3a0a06e0.jpeg").is_none());
     }
 }

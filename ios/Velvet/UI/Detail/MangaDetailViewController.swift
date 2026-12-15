@@ -98,7 +98,41 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
         snap.reconfigureItems(chapters.map { $0.id })
         dataSource.apply(snap, animatingDifferences: false)
         updateReadButton()
+        updateTranslatorMenu()
         view.setNeedsLayout()
+    }
+
+    /// Lets the reader pick whose translation is listed (shown only when a title has several).
+    private func updateTranslatorMenu() {
+        let translators = (try? core.translators(mangaId: mangaID)) ?? []
+        guard translators.count > 1 else {
+            navigationItem.rightBarButtonItem = nil
+            return
+        }
+        let current = manga?.translator
+        let hasCurrent = current != nil && translators.contains { $0.name == current }
+        var actions: [UIAction] = [
+            UIAction(title: "Default", subtitle: "One entry per chapter", state: hasCurrent ? .off : .on) { [weak self] _ in
+                self?.chooseTranslator(nil)
+            }
+        ]
+        for t in translators {
+            actions.append(UIAction(title: t.name, subtitle: "\(t.chapterCount) chapters", state: (hasCurrent && t.name == current) ? .on : .off) { [weak self] _ in
+                self?.chooseTranslator(t.name)
+            })
+        }
+        let item = UIBarButtonItem(title: "Translator", image: UIImage(systemName: "person.2"), primaryAction: nil, menu: UIMenu(title: "Translator", children: actions))
+        navigationItem.rightBarButtonItem = item
+    }
+
+    private func chooseTranslator(_ name: String?) {
+        do {
+            try core.setTranslator(mangaId: mangaID, translator: name)
+            reload()
+            tableView.setContentOffset(CGPoint(x: 0, y: -tableView.adjustedContentInset.top), animated: false)
+        } catch {
+            showError(error)
+        }
     }
 
     /// Chapter to resume: the oldest unread one (the list is newest-first).

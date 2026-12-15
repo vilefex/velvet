@@ -2,7 +2,7 @@
   "id": "ru.comx",
   "name": "COM-X",
   "lang": "ru",
-  "version": 1,
+  "version": 2,
   "base_url": "https://com-x.life",
   "kind": "js",
   "entry": "source.js",

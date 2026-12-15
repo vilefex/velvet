@@ -10,10 +10,18 @@ function abs(u) {
 function path(u) { return u.replace(/^https?:\/\/[^\/]+/, ""); }
 function img(n) { return abs((n.attrs["data-src"] && n.attrs["data-src"].trim()) || n.attrs.src); }
 
+function verifyError(msg) { return new Error("MangaPoisk: " + msg + " [[verify:" + BASE + "/]]"); }
+
 function get(url) {
   var res = velvet.fetch(url);
+  var b = res.body || "";
+  if (b.indexOf("restricted access from your current IP") >= 0) throw new Error("MangaPoisk: доступ с вашего IP закрыт (гео-блокировка). Нужен другой IP/VPN");
+  var challenge = /Just a moment|cf-chl|Checking your browser|ddos-guard/i.test(b.substring(0, 4000));
+  if (res.status === 403 || res.status === 503 || (challenge && b.indexOf("manga-card") < 0 && b.indexOf("chapter-item") < 0)) {
+    throw verifyError("сайт требует проверку браузера (HTTP " + res.status + ")");
+  }
   if (res.status >= 400) throw new Error("MangaPoisk: HTTP " + res.status);
-  return res.body;
+  return b;
 }
 
 function catalog(sortBy, page) {
@@ -25,6 +33,7 @@ function catalog(sortBy, page) {
     var im = velvet.select(c.html, "a > img")[0];
     return { url: path(a.attrs.href), title: t.split("/")[0].trim(), cover_url: im ? img(im) : null };
   }).filter(Boolean);
+  if (!mangas.length && body.indexOf("manga-card") < 0) throw verifyError("каталог не получен (страница-заглушка)");
   var next = velvet.select(body, "ul li").some(function (li) {
     return li.text.indexOf("Вперёд") >= 0 && velvet.select(li.html, "a").length > 0;
   });
@@ -84,6 +93,8 @@ function parseDate(s) {
 }
 
 function chapterList(url) {
+  var tab = get(BASE + url + "?tab=chapters");
+  if (tab.indexOf("Главы удалены по требованию правообладателя") >= 0) throw new Error("Лицензировано - нет глав");
   var first = get(BASE + url + "/chaptersList");
   var items = function (body) {
     return velvet.select(body, ".chapter-item").map(function (c) {

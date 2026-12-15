@@ -67,3 +67,18 @@ Host import (module `velvet`)
   the guest via `alloc` and returns it packed the same way (`0` = failure).
 
 The module is interpreted with a fuel budget of 2·10⁹ instructions per call.
+
+## Translators (`alt`)
+
+`chapterList` may return **every translator's upload** of a chapter. Mark the one that should be shown by
+default (the site's main translator) as usual and every other upload of the same chapter with
+`"alt": true`. `scanlator` carries the translator's name. The app lists only non-`alt` chapters until the
+reader picks a translator on the title page (*Translator*), after which only that translator's chapters are
+shown (library counts, updates and the reader's next/previous follow the choice).
+
+## Browser checks (`[[verify:URL]]`)
+
+Some sites sit behind an anti-bot page that only a real browser can pass. Throw an error whose message
+ends with `[[verify:https://site/]]`; the app strips the marker and offers **Open browser**. The cookies
+obtained there are handed to the HTTP client (which also keeps a cookie jar between calls), so the next
+request goes through.
