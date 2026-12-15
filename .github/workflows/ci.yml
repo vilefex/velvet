@@ -44,8 +44,7 @@ jobs:
 
       - name: Select Xcode
         run: |
-          ls /Applications | grep -i xcode || true
-          sudo xcode-select -s /Applications/Xcode_16.2.app 2>/dev/null || true
+          sudo xcode-select -s /Applications/Xcode_26.2.app
           xcodebuild -version
           swift --version
 
