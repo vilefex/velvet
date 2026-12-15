@@ -41,8 +41,16 @@ for t in "${TARGETS[@]}"; do
     *) sdk="$(sdk_path iphonesimulator)" ;;
   esac
   env_t="${t//-/_}"
-  # rquickjs has no pre-generated bindings for iOS, so bindgen needs the SDK sysroot.
-  export "BINDGEN_EXTRA_CLANG_ARGS_${env_t}=--sysroot=${sdk} -isysroot ${sdk}"
+
+  # bindgen 0.69.5 emits a Rust-only target triple that Apple Clang 17 rejects.
+  # Override only bindgen's clang target; Cargo still builds the Rust target below.
+  if [[ "$t" == "aarch64-apple-ios-sim" ]]; then
+    export "BINDGEN_EXTRA_CLANG_ARGS_${env_t}=--target=arm64-apple-ios-simulator --sysroot=${sdk} -isysroot ${sdk}"
+  else
+    # rquickjs has no pre-generated bindings for iOS, so bindgen needs the SDK sysroot.
+    export "BINDGEN_EXTRA_CLANG_ARGS_${env_t}=--sysroot=${sdk} -isysroot ${sdk}"
+  fi
+
   # shellcheck disable=SC2086
   cargo build -p velvet-core --features bindgen $CARGO_PROFILE_FLAG --target "$t"
 done
