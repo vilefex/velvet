@@ -1,0 +1,323 @@
+import UIKit
+
+final class MangaDetailViewController: UIViewController, UITableViewDelegate {
+    private let mangaID: Int64
+    private var manga: StoredManga?
+    private var chapters: [StoredChapter] = []
+    private var chaptersByID: [Int64: StoredChapter] = [:]
+
+    private let tableView = UITableView(frame: .zero, style: .plain)
+    private var dataSource: UITableViewDiffableDataSource<Int, Int64>!
+    private let header = MangaHeaderView()
+    private let readButton = UIButton(type: .system)
+    private let refresh = UIRefreshControl()
+
+    init(mangaID: Int64) {
+        self.mangaID = mangaID
+        super.init(nibName: nil, bundle: nil)
+    }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        navigationItem.largeTitleDisplayMode = .never
+
+        tableView.frame = view.bounds
+        tableView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        tableView.delegate = self
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "chapter")
+        tableView.refreshControl = refresh
+        tableView.contentInset.bottom = 70
+        tableView.verticalScrollIndicatorInsets.bottom = 70
+        refresh.addTarget(self, action: #selector(refreshFromSource), for: .valueChanged)
+        view.addSubview(tableView)
+
+        dataSource = UITableViewDiffableDataSource<Int, Int64>(tableView: tableView) { [weak self] tv, indexPath, id in
+            let cell = tv.dequeueReusableCell(withIdentifier: "chapter", for: indexPath)
+            guard let ch = self?.chaptersByID[id] else { return cell }
+            var config = UIListContentConfiguration.subtitleCell()
+            config.text = ch.name
+            var details: [String] = []
+            if ch.dateUpload > 0 { details.append(Formatters.relativeDate(millis: ch.dateUpload)) }
+            if !ch.read && ch.lastPageRead > 0 { details.append("Page \(ch.lastPageRead + 1)") }
+            if let s = ch.scanlator { details.append(s) }
+            config.secondaryText = details.joined(separator: " · ")
+            config.textProperties.color = ch.read ? .tertiaryLabel : .label
+            config.secondaryTextProperties.color = ch.read ? .tertiaryLabel : .secondaryLabel
+            cell.contentConfiguration = config
+            cell.accessoryView = ch.bookmark ? UIImageView(image: UIImage(systemName: "bookmark.fill")) : nil
+            return cell
+        }
+
+        header.onFavorite = { [weak self] in self?.toggleFavorite() }
+        header.onCategories = { [weak self] in self?.chooseCategories() }
+        tableView.tableHeaderView = header
+
+        readButton.setTitle("Start reading", for: .normal)
+        readButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .semibold)
+        readButton.backgroundColor = Theme.accent
+        readButton.setTitleColor(.white, for: .normal)
+        readButton.layer.cornerRadius = 14
+        readButton.layer.cornerCurve = .continuous
+        readButton.addTarget(self, action: #selector(continueReading), for: .touchUpInside)
+        view.addSubview(readButton)
+
+        reload()
+        if chapters.isEmpty { refresh.beginRefreshing(); refreshFromSource() }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        reload()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let safe = view.safeAreaInsets
+        readButton.frame = CGRect(x: 16, y: view.bounds.height - safe.bottom - 58, width: view.bounds.width - 32, height: 50)
+        let width = tableView.bounds.width
+        if header.frame.width != width || header.needsResize {
+            header.frame.size.width = width
+            header.frame.size.height = header.fittingHeight(width: width)
+            tableView.tableHeaderView = header
+            header.needsResize = false
+        }
+    }
+
+    private func reload() {
+        guard let m = try? core.manga(id: mangaID) else { return }
+        manga = m
+        title = m.info.title
+        chapters = (try? core.chapters(mangaId: mangaID)) ?? []
+        chaptersByID = Dictionary(uniqueKeysWithValues: chapters.map { ($0.id, $0) })
+        header.configure(manga: m, chapterCount: chapters.count)
+        var snap = NSDiffableDataSourceSnapshot<Int, Int64>()
+        snap.appendSections([0])
+        snap.appendItems(chapters.map { $0.id })
+        snap.reconfigureItems(chapters.map { $0.id })
+        dataSource.apply(snap, animatingDifferences: false)
+        updateReadButton()
+        view.setNeedsLayout()
+    }
+
+    /// Chapter to resume: the oldest unread one (the list is newest-first).
+    private func resumeChapter() -> StoredChapter? {
+        if let inProgress = chapters.filter({ !$0.read && $0.lastPageRead > 0 }).max(by: { $0.dateUpload > $1.dateUpload }) {
+            return inProgress
+        }
+        return chapters.last(where: { !$0.read }) ?? chapters.first
+    }
+
+    private func updateReadButton() {
+        readButton.isHidden = chapters.isEmpty
+        guard let ch = resumeChapter() else { return }
+        let started = chapters.contains { $0.read || $0.lastPageRead > 0 }
+        readButton.setTitle(started ? "Continue · \(ch.name)" : "Start reading", for: .normal)
+    }
+
+    @objc private func continueReading() {
+        guard let ch = resumeChapter() else { return }
+        presentReader(mangaID: mangaID, chapterID: ch.id)
+    }
+
+    @objc private func refreshFromSource() {
+        Task { @MainActor [self] in
+            defer { refresh.endRefreshing() }
+            do {
+                _ = try await core.refreshManga(mangaId: mangaID)
+                reload()
+            } catch {
+                showError(error, title: "Could not refresh")
+            }
+        }
+    }
+
+    private func toggleFavorite() {
+        guard let m = manga else { return }
+        let newValue = !m.favorite
+        do {
+            try core.setFavorite(mangaId: mangaID, favorite: newValue)
+            reload()
+            if newValue, !((try? core.categories()) ?? []).isEmpty { chooseCategories() }
+        } catch {
+            showError(error)
+        }
+    }
+
+    private func chooseCategories() {
+        let picker = CategoriesViewController(pickFor: mangaID)
+        let nav = UINavigationController(rootViewController: picker)
+        nav.modalPresentationStyle = .pageSheet
+        present(nav, animated: true)
+    }
+
+    // MARK: Table delegate
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard let id = dataSource.itemIdentifier(for: indexPath) else { return }
+        presentReader(mangaID: mangaID, chapterID: id)
+    }
+
+    func tableView(_ tableView: UITableView, leadingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard let id = dataSource.itemIdentifier(for: indexPath), let ch = chaptersByID[id] else { return nil }
+        let action = UIContextualAction(style: .normal, title: ch.read ? "Unread" : "Read") { [weak self] _, _, done in
+            try? core.markChaptersRead(chapterIds: [id], read: !ch.read)
+            self?.reload()
+            done(true)
+        }
+        action.image = UIImage(systemName: ch.read ? "eye.slash" : "eye")
+        action.backgroundColor = Theme.accent
+        return UISwipeActionsConfiguration(actions: [action])
+    }
+
+    func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard let id = dataSource.itemIdentifier(for: indexPath), let ch = chaptersByID[id] else { return nil }
+        let bookmark = UIContextualAction(style: .normal, title: ch.bookmark ? "Remove" : "Bookmark") { [weak self] _, _, done in
+            try? core.setChapterBookmark(chapterId: id, bookmark: !ch.bookmark)
+            self?.reload()
+            done(true)
+        }
+        bookmark.image = UIImage(systemName: "bookmark")
+        bookmark.backgroundColor = .systemOrange
+        let readAbove = UIContextualAction(style: .normal, title: "Read above") { [weak self] _, _, done in
+            guard let self else { return }
+            // The list is newest-first, so everything *below* is older; mark older ones as read.
+            let older = self.chapters.suffix(from: indexPath.row).map { $0.id }
+            try? core.markChaptersRead(chapterIds: older, read: true)
+            self.reload()
+            done(true)
+        }
+        readAbove.backgroundColor = .systemGray
+        return UISwipeActionsConfiguration(actions: [bookmark, readAbove])
+    }
+}
+
+/// Cover, title, author, status, genres, description and action buttons.
+final class MangaHeaderView: UIView {
+    var onFavorite: (() -> Void)?
+    var onCategories: (() -> Void)?
+    var needsResize = false
+
+    private let cover = UIImageView()
+    private let titleLabel = UILabel()
+    private let metaLabel = UILabel()
+    private let genresLabel = UILabel()
+    private let descriptionLabel = UILabel()
+    private let favoriteButton = UIButton(type: .system)
+    private let categoriesButton = UIButton(type: .system)
+    private let countLabel = UILabel()
+    private var coverURL: String?
+    private var expanded = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        cover.contentMode = .scaleAspectFill
+        cover.clipsToBounds = true
+        cover.layer.cornerRadius = 8
+        cover.layer.cornerCurve = .continuous
+        cover.backgroundColor = .secondarySystemFill
+
+        titleLabel.font = .systemFont(ofSize: 22, weight: .bold)
+        titleLabel.numberOfLines = 3
+        metaLabel.font = .systemFont(ofSize: 14)
+        metaLabel.textColor = .secondaryLabel
+        metaLabel.numberOfLines = 3
+        genresLabel.font = .systemFont(ofSize: 13)
+        genresLabel.textColor = Theme.accent
+        genresLabel.numberOfLines = 2
+        descriptionLabel.font = .systemFont(ofSize: 15)
+        descriptionLabel.numberOfLines = 4
+        descriptionLabel.isUserInteractionEnabled = true
+        descriptionLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleDescription)))
+        countLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        countLabel.textColor = .secondaryLabel
+
+        favoriteButton.addTarget(self, action: #selector(favoriteTapped), for: .touchUpInside)
+        categoriesButton.setImage(UIImage(systemName: "folder"), for: .normal)
+        categoriesButton.setTitle(" Categories", for: .normal)
+        categoriesButton.addTarget(self, action: #selector(categoriesTapped), for: .touchUpInside)
+
+        [cover, titleLabel, metaLabel, genresLabel, descriptionLabel, favoriteButton, categoriesButton, countLabel].forEach(addSubview)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func favoriteTapped() { onFavorite?() }
+    @objc private func categoriesTapped() { onCategories?() }
+    @objc private func toggleDescription() {
+        expanded.toggle()
+        descriptionLabel.numberOfLines = expanded ? 0 : 4
+        needsResize = true
+        superview?.setNeedsLayout()
+        (superview as? UITableView)?.superview?.setNeedsLayout()
+    }
+
+    func configure(manga m: StoredManga, chapterCount: Int) {
+        titleLabel.text = m.info.title
+        var meta: [String] = []
+        if let a = m.info.author, !a.isEmpty { meta.append(a) }
+        if let a = m.info.artist, !a.isEmpty, a != m.info.author { meta.append(a) }
+        switch m.info.status {
+        case .ongoing: meta.append("Ongoing")
+        case .completed: meta.append("Completed")
+        case .hiatus: meta.append("On hiatus")
+        case .cancelled: meta.append("Cancelled")
+        case .unknown: break
+        }
+        metaLabel.text = meta.joined(separator: "\n")
+        genresLabel.text = m.info.genres.joined(separator: " · ")
+        descriptionLabel.text = m.info.description
+        countLabel.text = "\(chapterCount) chapters"
+        favoriteButton.setImage(UIImage(systemName: m.favorite ? "heart.fill" : "heart"), for: .normal)
+        favoriteButton.setTitle(m.favorite ? " In library" : " Add to library", for: .normal)
+        needsResize = true
+
+        if let url = m.info.coverUrl, url != coverURL {
+            coverURL = url
+            let base = core.sources().first { $0.id == m.info.sourceId }?.baseUrl
+            let request = CoverCell.request(url: url, referer: base, width: 110)
+            if let hit = imagePipeline.cached(request) { cover.image = hit } else {
+                Task { [weak self] in
+                    guard let image = try? await imagePipeline.image(request) else { return }
+                    await MainActor.run { self?.cover.image = image }
+                }
+            }
+        }
+    }
+
+    private func layout(width: CGFloat, apply: Bool) -> CGFloat {
+        let pad: CGFloat = 16
+        let coverW: CGFloat = 110
+        let coverH = coverW * Theme.coverAspect
+        let textX = pad + coverW + 14
+        let textW = width - textX - pad
+        func h(_ l: UILabel, _ w: CGFloat) -> CGFloat {
+            l.text?.isEmpty == false ? ceil(l.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude)).height) : 0
+        }
+        var y: CGFloat = 16
+        let th = h(titleLabel, textW), mh = h(metaLabel, textW), gh = h(genresLabel, textW)
+        if apply {
+            cover.frame = CGRect(x: pad, y: y, width: coverW, height: coverH)
+            titleLabel.frame = CGRect(x: textX, y: y, width: textW, height: th)
+            metaLabel.frame = CGRect(x: textX, y: y + th + 6, width: textW, height: mh)
+            genresLabel.frame = CGRect(x: textX, y: y + th + 6 + mh + 6, width: textW, height: gh)
+        }
+        y += max(coverH, th + mh + gh + 12) + 12
+        if apply { favoriteButton.frame = CGRect(x: pad, y: y, width: 150, height: 36); categoriesButton.frame = CGRect(x: pad + 160, y: y, width: 140, height: 36) }
+        y += 44
+        let dh = h(descriptionLabel, width - pad * 2)
+        if apply { descriptionLabel.frame = CGRect(x: pad, y: y, width: width - pad * 2, height: dh) }
+        y += dh + (dh > 0 ? 12 : 0)
+        if apply { countLabel.frame = CGRect(x: pad, y: y, width: width - pad * 2, height: 20) }
+        return y + 28
+    }
+
+    func fittingHeight(width: CGFloat) -> CGFloat { layout(width: width, apply: false) }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        _ = layout(width: bounds.width, apply: true)
+    }
+}

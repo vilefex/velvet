@@ -1,0 +1,31 @@
+{
+  "id": "example.declarative",
+  "name": "Example (CSS rules)",
+  "lang": "en",
+  "version": 1,
+  "base_url": "https://example.org",
+  "kind": "declarative",
+  "supports_latest": true,
+  "declarative": {
+    "popular_path": "/popular?page={page}",
+    "latest_path": "/latest?page={page}",
+    "search_path": "/search?q={query}&page={page}",
+    "list": {
+      "item": ".card",
+      "title": "a.title",
+      "url": "a.title@href",
+      "cover": "img@src",
+      "next_page": "a.next"
+    },
+    "details": {
+      "title": "h1",
+      "author": ".author",
+      "description": ".description",
+      "genres": ".genres a",
+      "status": ".status",
+      "cover": ".cover img@src"
+    },
+    "chapters": { "item": ".chapters li", "name": "a", "url": "a@href", "date": ".date" },
+    "pages": { "item": ".reader img", "url": "@src" }
+  }
+}

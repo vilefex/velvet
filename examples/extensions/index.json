@@ -1,0 +1,4 @@
+[
+  { "id": "example.declarative", "name": "Example (CSS rules)", "lang": "en", "version": 1, "manifest_url": "example-declarative/manifest.json" },
+  { "id": "example.js", "name": "Example (JS)", "lang": "en", "version": 1, "manifest_url": "example-js/manifest.json" }
+]

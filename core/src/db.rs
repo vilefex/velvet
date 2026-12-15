@@ -1,0 +1,563 @@
+//! SQLite persistence (library, chapters, categories, history).
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use crate::error::{Result, VelvetError};
+use crate::models::*;
+
+const MIGRATIONS: &[&str] = &[
+    // v1
+    r#"
+    CREATE TABLE manga (
+        id INTEGER PRIMARY KEY,
+        source_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        author TEXT,
+        artist TEXT,
+        description TEXT,
+        genres TEXT NOT NULL DEFAULT '[]',
+        status INTEGER NOT NULL DEFAULT 0,
+        cover_url TEXT,
+        favorite INTEGER NOT NULL DEFAULT 0,
+        date_added INTEGER NOT NULL DEFAULT 0,
+        last_update INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (source_id, url)
+    );
+    CREATE INDEX manga_favorite ON manga (favorite);
+
+    CREATE TABLE chapter (
+        id INTEGER PRIMARY KEY,
+        manga_id INTEGER NOT NULL REFERENCES manga (id) ON DELETE CASCADE,
+        url TEXT NOT NULL,
+        name TEXT NOT NULL,
+        number REAL NOT NULL DEFAULT -1,
+        scanlator TEXT,
+        date_upload INTEGER NOT NULL DEFAULT 0,
+        date_fetch INTEGER NOT NULL DEFAULT 0,
+        read INTEGER NOT NULL DEFAULT 0,
+        bookmark INTEGER NOT NULL DEFAULT 0,
+        last_page_read INTEGER NOT NULL DEFAULT 0,
+        source_order INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (manga_id, url)
+    );
+    CREATE INDEX chapter_manga ON chapter (manga_id);
+    CREATE INDEX chapter_fetch ON chapter (date_fetch);
+
+    CREATE TABLE category (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        sort INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE manga_category (
+        manga_id INTEGER NOT NULL REFERENCES manga (id) ON DELETE CASCADE,
+        category_id INTEGER NOT NULL REFERENCES category (id) ON DELETE CASCADE,
+        PRIMARY KEY (manga_id, category_id)
+    );
+
+    CREATE TABLE history (
+        chapter_id INTEGER PRIMARY KEY REFERENCES chapter (id) ON DELETE CASCADE,
+        read_at INTEGER NOT NULL
+    );
+    CREATE INDEX history_read_at ON history (read_at);
+    "#,
+];
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
+            tx.commit()?;
+        }
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    // ---------------------------------------------------------------- manga
+
+    /// Inserts or updates a manga. Empty fields never overwrite existing data,
+    /// so a thin listing entry does not wipe previously fetched details.
+    pub fn upsert_manga(&self, m: &MangaInfo) -> Result<i64> {
+        let conn = self.lock();
+        let genres = serde_json::to_string(&m.genres)?;
+        conn.execute(
+            "INSERT INTO manga (source_id, url, title, author, artist, description, genres, status, cover_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (source_id, url) DO UPDATE SET
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,
+                author = COALESCE(NULLIF(excluded.author, ''), author),
+                artist = COALESCE(NULLIF(excluded.artist, ''), artist),
+                description = COALESCE(NULLIF(excluded.description, ''), description),
+                genres = CASE WHEN excluded.genres != '[]' THEN excluded.genres ELSE genres END,
+                status = CASE WHEN excluded.status != 0 THEN excluded.status ELSE status END,
+                cover_url = COALESCE(NULLIF(excluded.cover_url, ''), cover_url)",
+            params![
+                m.source_id,
+                m.url,
+                m.title,
+                m.author,
+                m.artist,
+                m.description,
+                genres,
+                m.status.to_i64(),
+                m.cover_url
+            ],
+        )?;
+        let id = conn.query_row(
+            "SELECT id FROM manga WHERE source_id = ?1 AND url = ?2",
+            params![m.source_id, m.url],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn get_manga(&self, id: i64) -> Result<StoredManga> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, source_id, url, title, author, artist, description, genres, status,
+                    cover_url, favorite, date_added, last_update
+             FROM manga WHERE id = ?1",
+            params![id],
+            manga_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| VelvetError::NotFound(format!("manga {id}")))
+    }
+
+    pub fn set_favorite(&self, id: i64, favorite: bool, now: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE manga SET favorite = ?2,
+                date_added = CASE WHEN ?2 = 1 THEN ?3 ELSE date_added END
+             WHERE id = ?1",
+            params![id, favorite as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_manga(&self, id: i64, now: i64) -> Result<()> {
+        self.lock()
+            .execute("UPDATE manga SET last_update = ?2 WHERE id = ?1", params![id, now])?;
+        Ok(())
+    }
+
+    pub fn favorite_ids(&self) -> Result<Vec<i64>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT id FROM manga WHERE favorite = 1")?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(ids)
+    }
+
+    pub fn library(&self, category: Option<i64>) -> Result<Vec<LibraryManga>> {
+        let conn = self.lock();
+        let sql = "SELECT m.id, m.source_id, m.title, m.cover_url, m.last_update,
+                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id = m.id AND c.read = 0),
+                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id = m.id),
+                COALESCE((SELECT MAX(h.read_at) FROM history h
+                          JOIN chapter c ON c.id = h.chapter_id WHERE c.manga_id = m.id), 0)
+             FROM manga m
+             WHERE m.favorite = 1
+               AND (?1 IS NULL OR m.id IN (SELECT manga_id FROM manga_category WHERE category_id = ?1))
+             ORDER BY m.title COLLATE NOCASE";
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![category], |r| {
+                Ok(LibraryManga {
+                    id: r.get(0)?,
+                    source_id: r.get(1)?,
+                    title: r.get(2)?,
+                    cover_url: r.get(3)?,
+                    last_update: r.get(4)?,
+                    unread_count: r.get::<_, i64>(5)? as u32,
+                    total_count: r.get::<_, i64>(6)? as u32,
+                    last_read_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // ------------------------------------------------------------- chapters
+
+    /// Replaces the chapter list with the remote one, preserving read state.
+    /// Returns the number of chapters that were not known before.
+    pub fn sync_chapters(&self, manga_id: i64, remote: &[ChapterInfo], now: i64) -> Result<u32> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let mut new_count = 0u32;
+        for (order, ch) in remote.iter().enumerate() {
+            let existed: bool = tx
+                .query_row(
+                    "SELECT 1 FROM chapter WHERE manga_id = ?1 AND url = ?2",
+                    params![manga_id, ch.url],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if existed {
+                tx.execute(
+                    "UPDATE chapter SET name = ?3, number = ?4, scanlator = ?5,
+                        date_upload = ?6, source_order = ?7
+                     WHERE manga_id = ?1 AND url = ?2",
+                    params![
+                        manga_id,
+                        ch.url,
+                        ch.name,
+                        ch.number,
+                        ch.scanlator,
+                        ch.date_upload,
+                        order as i64
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO chapter (manga_id, url, name, number, scanlator, date_upload, date_fetch, source_order)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![manga_id, ch.url, ch.name, ch.number, ch.scanlator, ch.date_upload, now, order as i64],
+                )?;
+                new_count += 1;
+            }
+        }
+        if !remote.is_empty() {
+            let urls: std::collections::HashSet<&str> = remote.iter().map(|c| c.url.as_str()).collect();
+            let known: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare("SELECT id, url FROM chapter WHERE manga_id = ?1")?;
+                let rows = stmt
+                    .query_map(params![manga_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            for (id, url) in known {
+                if !urls.contains(url.as_str()) {
+                    tx.execute("DELETE FROM chapter WHERE id = ?1", params![id])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(new_count)
+    }
+
+    pub fn chapters(&self, manga_id: i64) -> Result<Vec<StoredChapter>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, manga_id, url, name, number, scanlator, date_upload, read, bookmark, last_page_read
+             FROM chapter WHERE manga_id = ?1 ORDER BY source_order ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![manga_id], chapter_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_chapter(&self, id: i64) -> Result<StoredChapter> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, manga_id, url, name, number, scanlator, date_upload, read, bookmark, last_page_read
+             FROM chapter WHERE id = ?1",
+            params![id],
+            chapter_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| VelvetError::NotFound(format!("chapter {id}")))
+    }
+
+    /// Stores reading progress and bumps the history entry.
+    pub fn set_progress(&self, chapter_id: i64, last_page: u32, read: bool, now: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE chapter SET last_page_read = ?2, read = CASE WHEN ?3 = 1 THEN 1 ELSE read END WHERE id = ?1",
+            params![chapter_id, last_page, read as i64],
+        )?;
+        conn.execute(
+            "INSERT INTO history (chapter_id, read_at) VALUES (?1, ?2)
+             ON CONFLICT (chapter_id) DO UPDATE SET read_at = excluded.read_at",
+            params![chapter_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_read(&self, chapter_ids: &[i64], read: bool) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for id in chapter_ids {
+            tx.execute(
+                "UPDATE chapter SET read = ?2, last_page_read = CASE WHEN ?2 = 0 THEN 0 ELSE last_page_read END
+                 WHERE id = ?1",
+                params![id, read as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_bookmark(&self, chapter_id: i64, bookmark: bool) -> Result<()> {
+        self.lock().execute(
+            "UPDATE chapter SET bookmark = ?2 WHERE id = ?1",
+            params![chapter_id, bookmark as i64],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------- history and updates
+
+    pub fn history(&self, limit: u32) -> Result<Vec<HistoryItem>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT c.id, m.id, m.title, m.cover_url, c.name, c.number, h.read_at
+             FROM history h
+             JOIN chapter c ON c.id = h.chapter_id
+             JOIN manga m ON m.id = c.manga_id
+             ORDER BY h.read_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(HistoryItem {
+                    chapter_id: r.get(0)?,
+                    manga_id: r.get(1)?,
+                    manga_title: r.get(2)?,
+                    cover_url: r.get(3)?,
+                    chapter_name: r.get(4)?,
+                    chapter_number: r.get(5)?,
+                    read_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        self.lock().execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
+    pub fn recent_updates(&self, limit: u32) -> Result<Vec<UpdateItem>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT c.id, m.id, m.title, m.cover_url, c.name, c.read, c.date_fetch
+             FROM chapter c JOIN manga m ON m.id = c.manga_id
+             WHERE m.favorite = 1 AND c.date_fetch > m.date_added
+             ORDER BY c.date_fetch DESC, c.date_upload DESC, c.source_order ASC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(UpdateItem {
+                    chapter_id: r.get(0)?,
+                    manga_id: r.get(1)?,
+                    manga_title: r.get(2)?,
+                    cover_url: r.get(3)?,
+                    chapter_name: r.get(4)?,
+                    read: r.get::<_, i64>(5)? != 0,
+                    date_fetch: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // ----------------------------------------------------------- categories
+
+    pub fn categories(&self) -> Result<Vec<LibraryCategory>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT id, name, sort FROM category ORDER BY sort, id")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(LibraryCategory {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    sort: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_category(&self, name: &str) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO category (name, sort) VALUES (?1, COALESCE((SELECT MAX(sort) + 1 FROM category), 0))",
+            params![name],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn rename_category(&self, id: i64, name: &str) -> Result<()> {
+        self.lock()
+            .execute("UPDATE category SET name = ?2 WHERE id = ?1", params![id, name])?;
+        Ok(())
+    }
+
+    pub fn delete_category(&self, id: i64) -> Result<()> {
+        self.lock().execute("DELETE FROM category WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn set_manga_categories(&self, manga_id: i64, category_ids: &[i64]) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM manga_category WHERE manga_id = ?1", params![manga_id])?;
+        for cid in category_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO manga_category (manga_id, category_id) VALUES (?1, ?2)",
+                params![manga_id, cid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn manga_categories(&self, manga_id: i64) -> Result<Vec<i64>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT category_id FROM manga_category WHERE manga_id = ?1")?;
+        let rows = stmt
+            .query_map(params![manga_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(rows)
+    }
+}
+
+fn manga_from_row(r: &Row<'_>) -> rusqlite::Result<StoredManga> {
+    let genres: String = r.get(7)?;
+    Ok(StoredManga {
+        id: r.get(0)?,
+        info: MangaInfo {
+            source_id: r.get(1)?,
+            url: r.get(2)?,
+            title: r.get(3)?,
+            author: r.get(4)?,
+            artist: r.get(5)?,
+            description: r.get(6)?,
+            genres: serde_json::from_str(&genres).unwrap_or_default(),
+            status: MangaStatus::from_i64(r.get(8)?),
+            cover_url: r.get(9)?,
+        },
+        favorite: r.get::<_, i64>(10)? != 0,
+        date_added: r.get(11)?,
+        last_update: r.get(12)?,
+    })
+}
+
+fn chapter_from_row(r: &Row<'_>) -> rusqlite::Result<StoredChapter> {
+    Ok(StoredChapter {
+        id: r.get(0)?,
+        manga_id: r.get(1)?,
+        url: r.get(2)?,
+        name: r.get(3)?,
+        number: r.get(4)?,
+        scanlator: r.get(5)?,
+        date_upload: r.get(6)?,
+        read: r.get::<_, i64>(7)? != 0,
+        bookmark: r.get::<_, i64>(8)? != 0,
+        last_page_read: r.get::<_, i64>(9)? as u32,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manga(url: &str, title: &str) -> MangaInfo {
+        MangaInfo {
+            source_id: "src".into(),
+            url: url.into(),
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    fn chapter(n: u32) -> ChapterInfo {
+        ChapterInfo {
+            url: format!("/c/{n}"),
+            name: format!("Chapter {n}"),
+            number: n as f64,
+            scanlator: None,
+            date_upload: 0,
+        }
+    }
+
+    #[test]
+    fn upsert_keeps_existing_details() {
+        let db = Database::open_in_memory().unwrap();
+        let mut full = manga("/m/1", "One");
+        full.author = Some("Author".into());
+        full.genres = vec!["Action".into()];
+        let id = db.upsert_manga(&full).unwrap();
+        let id2 = db.upsert_manga(&manga("/m/1", "One")).unwrap();
+        assert_eq!(id, id2);
+        let stored = db.get_manga(id).unwrap();
+        assert_eq!(stored.info.author.as_deref(), Some("Author"));
+        assert_eq!(stored.info.genres, vec!["Action".to_string()]);
+    }
+
+    #[test]
+    fn chapter_sync_preserves_read_state_and_counts_new() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.upsert_manga(&manga("/m/1", "One")).unwrap();
+        db.set_favorite(id, true, 10).unwrap();
+        assert_eq!(db.sync_chapters(id, &[chapter(2), chapter(1)], 100).unwrap(), 2);
+        let chapters = db.chapters(id).unwrap();
+        assert_eq!(chapters[0].number, 2.0);
+        db.set_progress(chapters[0].id, 5, true, 200).unwrap();
+
+        let new = db
+            .sync_chapters(id, &[chapter(3), chapter(2), chapter(1)], 300)
+            .unwrap();
+        assert_eq!(new, 1);
+        let chapters = db.chapters(id).unwrap();
+        assert_eq!(chapters.len(), 3);
+        assert!(chapters.iter().find(|c| c.number == 2.0).unwrap().read);
+
+        let lib = db.library(None).unwrap();
+        assert_eq!(lib[0].unread_count, 2);
+        assert_eq!(db.history(10).unwrap().len(), 1);
+        assert_eq!(db.recent_updates(10).unwrap().len(), 3);
+
+        // chapters that disappeared remotely are removed
+        db.sync_chapters(id, &[chapter(3)], 400).unwrap();
+        assert_eq!(db.chapters(id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn categories_filter_library() {
+        let db = Database::open_in_memory().unwrap();
+        let a = db.upsert_manga(&manga("/a", "A")).unwrap();
+        let b = db.upsert_manga(&manga("/b", "B")).unwrap();
+        db.set_favorite(a, true, 1).unwrap();
+        db.set_favorite(b, true, 1).unwrap();
+        let cat = db.create_category("Reading").unwrap();
+        db.set_manga_categories(a, &[cat]).unwrap();
+        assert_eq!(db.library(Some(cat)).unwrap().len(), 1);
+        assert_eq!(db.library(None).unwrap().len(), 2);
+        db.delete_category(cat).unwrap();
+        assert_eq!(db.library(Some(cat)).unwrap().len(), 0);
+    }
+}

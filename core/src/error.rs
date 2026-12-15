@@ -1,0 +1,47 @@
+//! Error type shared by the whole core. It is exported to Swift as a flat
+//! `VelvetError` enum whose cases carry the rendered message.
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum VelvetError {
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("parse error: {0}")]
+    Parse(String),
+    #[error("database error: {0}")]
+    Database(String),
+    #[error("extension error: {0}")]
+    Extension(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("io error: {0}")]
+    Io(String),
+}
+
+pub type Result<T, E = VelvetError> = std::result::Result<T, E>;
+
+impl From<reqwest::Error> for VelvetError {
+    fn from(e: reqwest::Error) -> Self {
+        VelvetError::Network(e.without_url().to_string())
+    }
+}
+impl From<rusqlite::Error> for VelvetError {
+    fn from(e: rusqlite::Error) -> Self {
+        VelvetError::Database(e.to_string())
+    }
+}
+impl From<std::io::Error> for VelvetError {
+    fn from(e: std::io::Error) -> Self {
+        VelvetError::Io(e.to_string())
+    }
+}
+impl From<serde_json::Error> for VelvetError {
+    fn from(e: serde_json::Error) -> Self {
+        VelvetError::Parse(e.to_string())
+    }
+}
+impl From<url::ParseError> for VelvetError {
+    fn from(e: url::ParseError) -> Self {
+        VelvetError::Parse(e.to_string())
+    }
+}
