@@ -1,0 +1,10 @@
+{
+  "id": "ru.mangapoisk",
+  "name": "MangaPoisk",
+  "lang": "ru",
+  "version": 1,
+  "base_url": "https://mangapoisk.me",
+  "kind": "js",
+  "entry": "source.js",
+  "supports_latest": true
+}

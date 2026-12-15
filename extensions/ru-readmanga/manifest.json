@@ -1,0 +1,10 @@
+{
+  "id": "ru.readmanga",
+  "name": "ReadManga",
+  "lang": "ru",
+  "version": 1,
+  "base_url": "https://a.zazaza.me",
+  "kind": "js",
+  "entry": "source.js",
+  "supports_latest": true
+}

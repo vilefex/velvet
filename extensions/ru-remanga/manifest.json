@@ -1,0 +1,10 @@
+{
+  "id": "ru.remanga",
+  "name": "Remanga",
+  "lang": "ru",
+  "version": 1,
+  "base_url": "https://remanga.org",
+  "kind": "js",
+  "entry": "source.js",
+  "supports_latest": true
+}

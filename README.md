@@ -57,6 +57,11 @@ See [docs/EXTENSIONS.md](docs/EXTENSIONS.md). In the app: *Browse → Extensions
 then add a repository `index.json` or a manifest URL. Samples live in
 `examples/extensions`.
 
+### Ready-made sources
+
+`extensions/` holds MangaDex, MangaPill, Weeb Central (en) and MangaLib, Senkuro, InkStory,
+MangaBuff, COM-X, Remanga, MangaPoisk, ReadManga (ru). See [docs/SOURCES.md](docs/SOURCES.md).
+
 ## Status / roadmap
 
 Implemented: library with categories, chapter sync, read progress, history,

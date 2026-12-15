@@ -1,0 +1,10 @@
+{
+  "id": "en.mangadex",
+  "name": "MangaDex",
+  "lang": "en",
+  "version": 1,
+  "base_url": "https://mangadex.org",
+  "kind": "js",
+  "entry": "source.js",
+  "supports_latest": true
+}

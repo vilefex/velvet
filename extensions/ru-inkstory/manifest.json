@@ -1,0 +1,10 @@
+{
+  "id": "ru.inkstory",
+  "name": "InkStory",
+  "lang": "ru",
+  "version": 1,
+  "base_url": "https://inkstory.net",
+  "kind": "js",
+  "entry": "source.js",
+  "supports_latest": true
+}

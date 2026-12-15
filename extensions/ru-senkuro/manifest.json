@@ -1,0 +1,10 @@
+{
+  "id": "ru.senkuro",
+  "name": "Senkuro",
+  "lang": "ru",
+  "version": 1,
+  "base_url": "https://senkuro.com",
+  "kind": "js",
+  "entry": "source.js",
+  "supports_latest": false
+}
