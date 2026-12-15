@@ -24,7 +24,7 @@ function isGuard(res) {
 }
 
 function request(url, form) {
-  var lastErr = null;
+  var lastErr = null, verifyErr = null;
   for (var i = 0; i < MIRRORS.length; i++) {
     var origin = MIRRORS[i];
     var req = { url: origin + url };
@@ -34,15 +34,17 @@ function request(url, form) {
       req.body = Object.keys(form).map(function (k) { return k + "=" + encodeURIComponent(form[k]); }).join("&");
     }
     var res;
-    try { res = velvet.fetch(req); } catch (e) { lastErr = e; continue; } // unreachable mirror: try the next one
-    if (isGuard(res)) { if (!lastErr || lastErr.message.indexOf("[[verify:") < 0) lastErr = verifyError(origin); continue; }
+    try { res = velvet.fetch(req); } catch (e) { lastErr = new Error("COM-X: " + origin.replace("https://", "") + " недоступен (" + e.message + ")"); continue; } // unreachable mirror: try the next one
+    // A browser check must win over a network error of another mirror, otherwise the app never
+    // offers "Open browser" and the user only sees "error sending request".
+    if (isGuard(res)) { if (!verifyErr) verifyErr = verifyError(origin); continue; }
     if (res.status === 403) throw new Error("Контент недоступен (403). Возможно, нужна авторизация");
     if (res.status >= 500) { lastErr = new Error("COM-X: HTTP " + res.status); continue; }
     if (res.status >= 400) throw new Error("COM-X: HTTP " + res.status);
     BASE = origin;
     return res.body;
   }
-  throw lastErr || new Error("COM-X: сайт недоступен");
+  throw verifyErr || lastErr || new Error("COM-X: сайт недоступен");
 }
 
 function localTitle(t) { return t.replace(" / ", " | ").split(" | ").pop().trim(); }

@@ -2,8 +2,8 @@
   "id": "ru.mangapoisk",
   "name": "MangaPoisk",
   "lang": "ru",
-  "version": 2,
-  "base_url": "https://mangapoisk.me",
+  "version": 3,
+  "base_url": "https://mangapoisk.dev",
   "kind": "js",
   "entry": "source.js",
   "supports_latest": true

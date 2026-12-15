@@ -22,7 +22,20 @@ pub type Result<T, E = VelvetError> = std::result::Result<T, E>;
 
 impl From<reqwest::Error> for VelvetError {
     fn from(e: reqwest::Error) -> Self {
-        VelvetError::Network(e.without_url().to_string())
+        // `Display` of a reqwest error is only its outermost layer ("error sending request");
+        // the useful part (DNS failure, refused, TLS alert, reset, ...) lives in the source chain.
+        let e = e.without_url();
+        let mut msg = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(cause) = source {
+            let part = cause.to_string();
+            if !msg.contains(&part) {
+                msg.push_str(": ");
+                msg.push_str(&part);
+            }
+            source = cause.source();
+        }
+        VelvetError::Network(msg)
     }
 }
 impl From<rusqlite::Error> for VelvetError {

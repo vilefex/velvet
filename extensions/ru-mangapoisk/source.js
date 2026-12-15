@@ -1,5 +1,8 @@
 // MangaPoisk (Russian) - HTML scraping.
-var BASE = "https://mangapoisk.me";
+// The site moves between domains (.me is dead, .org redirects to .dev): every mirror is tried in turn
+// and the one that answered is remembered for the rest of the call.
+var MIRRORS = ["https://mangapoisk.dev", "https://mangapoisk.org", "https://mangapoisk.me"];
+var BASE = MIRRORS[0];
 
 function abs(u) {
   if (!u) return null;
@@ -12,20 +15,33 @@ function img(n) { return abs((n.attrs["data-src"] && n.attrs["data-src"].trim())
 
 function verifyError(msg) { return new Error("MangaPoisk: " + msg + " [[verify:" + BASE + "/]]"); }
 
+// Takes a path ("/manga?...") or an absolute URL of any mirror.
 function get(url) {
-  var res = velvet.fetch(url);
-  var b = res.body || "";
-  if (b.indexOf("restricted access from your current IP") >= 0) throw new Error("MangaPoisk: доступ с вашего IP закрыт (гео-блокировка). Нужен другой IP/VPN");
-  var challenge = /Just a moment|cf-chl|Checking your browser|ddos-guard/i.test(b.substring(0, 4000));
-  if (res.status === 403 || res.status === 503 || (challenge && b.indexOf("manga-card") < 0 && b.indexOf("chapter-item") < 0)) {
-    throw verifyError("сайт требует проверку браузера (HTTP " + res.status + ")");
+  var p = path(url);
+  var lastErr = null;
+  for (var i = 0; i < MIRRORS.length; i++) {
+    var origin = MIRRORS[i];
+    var res;
+    try { res = velvet.fetch(origin + p); } catch (e) { lastErr = e; continue; } // unreachable mirror: next one
+    var m = /^(https?:\/\/[^\/]+)/.exec(res.url || "");
+    var b = res.body || "";
+    if (b.indexOf("restricted access from your current IP") >= 0) { lastErr = new Error("MangaPoisk: доступ с вашего IP закрыт (гео-блокировка). Нужен другой IP/VPN"); continue; }
+    var challenge = /Just a moment|cf-chl|Checking your browser|ddos-guard/i.test(b.substring(0, 4000));
+    if (res.status === 403 || res.status === 503 || (challenge && b.indexOf("manga-card") < 0 && b.indexOf("chapter-item") < 0)) {
+      BASE = m ? m[1] : origin;
+      lastErr = verifyError("сайт требует проверку браузера (HTTP " + res.status + ")");
+      continue;
+    }
+    if (res.status >= 500) { lastErr = new Error("MangaPoisk: HTTP " + res.status); continue; }
+    if (res.status >= 400) throw new Error("MangaPoisk: HTTP " + res.status);
+    BASE = m ? m[1] : origin; // follow a domain redirect (.org -> .dev)
+    return b;
   }
-  if (res.status >= 400) throw new Error("MangaPoisk: HTTP " + res.status);
-  return b;
+  throw lastErr || new Error("MangaPoisk: сайт недоступен");
 }
 
 function catalog(sortBy, page) {
-  var body = get(BASE + "/manga?sortBy=" + encodeURIComponent(sortBy) + "&page=" + page);
+  var body = get("/manga?sortBy=" + encodeURIComponent(sortBy) + "&page=" + page);
   var mangas = velvet.select(body, ".manga-card").map(function (c) {
     var a = velvet.select(c.html, "a")[0];
     var t = a && a.attrs.title;
@@ -45,7 +61,7 @@ function latestUpdates(page) { return catalog("-last_chapter_at", page); }
 
 function searchManga(args) {
   if (args.query.length < 3) throw new Error("Запрос должен содержать не менее 3 символов");
-  var body = get(BASE + "/search?q=" + encodeURIComponent(args.query) + "&page=" + args.page);
+  var body = get("/search?q=" + encodeURIComponent(args.query) + "&page=" + args.page);
   var mangas = velvet.select(body, "article.card").map(function (c) {
     var a = velvet.select(c.html, "a.card-about")[0];
     if (!a) return null;
@@ -59,7 +75,7 @@ function searchManga(args) {
 }
 
 function mangaDetails(url) {
-  var body = get(BASE + url);
+  var body = get(url);
   var t = velvet.select(body, ".text-base span")[0];
   var desc = velvet.select(body, ".manga-description")[0];
   var spans = velvet.select(body, "span");
@@ -93,9 +109,9 @@ function parseDate(s) {
 }
 
 function chapterList(url) {
-  var tab = get(BASE + url + "?tab=chapters");
+  var tab = get(url + "?tab=chapters");
   if (tab.indexOf("Главы удалены по требованию правообладателя") >= 0) throw new Error("Лицензировано - нет глав");
-  var first = get(BASE + url + "/chaptersList");
+  var first = get(url + "/chaptersList");
   var items = function (body) {
     return velvet.select(body, ".chapter-item").map(function (c) {
       var title = velvet.select(c.html, "span.chapter-title")[0];
@@ -109,12 +125,12 @@ function chapterList(url) {
   var out = items(first);
   var last = 1;
   velvet.select(first, "li.page-item").forEach(function (li) { var n = parseInt(li.text, 10); if (!isNaN(n) && n > last) last = n; });
-  for (var p = 2; p <= last; p++) out = out.concat(items(get(BASE + url + "/chaptersList?page=" + p)));
+  for (var p = 2; p <= last; p++) out = out.concat(items(get(url + "/chaptersList?page=" + p)));
   return out;
 }
 
 function pageList(chapterUrl) {
-  var body = get(BASE + chapterUrl);
+  var body = get(chapterUrl);
   if (body.indexOf("text-error-500-400-token") >= 0) throw new Error("Лицензировано - глава удалена по требованию правообладателя");
   return velvet.select(body, "img.page-image").map(img).filter(Boolean);
 }

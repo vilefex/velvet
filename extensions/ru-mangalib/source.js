@@ -3,7 +3,7 @@
 // Translators: a chapter can exist in several "branches" (one per translator team). All open
 // branches are listed; the site's default branch is the default entry, the others are marked
 // `alt` and can be picked in the app (title page -> Translator).
-var APIS = ["https://api.cdnlibs.org", "https://api.mangalib.me", "https://api.cdnrulib.link", "https://api2.mangalib.me"];
+var APIS = ["https://api.cdnlibs.org", "https://api.lib.social", "https://api.mangalib.me", "https://api.cdnrulib.link", "https://api2.mangalib.me"];
 var SITE = "https://mangalib.me";
 var SITE_ID = 1;
 var IMG_SERVERS = ["compress", "main", "secondary", "download"]; // tried in this order
@@ -45,7 +45,8 @@ function listing(path) {
   return { mangas: list.map(toManga), has_next: more };
 }
 
-function popularManga(page) { return listing("/api/manga?site_id[]=" + SITE_ID + "&page=" + page); }
+// An explicit sort keeps the pages consistent (without one the API shuffles by a per-request seed).
+function popularManga(page) { return listing("/api/manga?site_id[]=" + SITE_ID + "&sort_by=rating_score&sort_type=desc&page=" + page); }
 function latestUpdates(page) { return listing("/api/latest-updates?page=" + page); }
 function searchManga(args) {
   return listing("/api/manga?site_id[]=" + SITE_ID + "&page=" + args.page + "&q=" + encodeURIComponent(args.query));
@@ -133,7 +134,13 @@ function chapterList(slug) {
     }));
   });
   groups.reverse(); // the API is oldest-first, the app wants newest-first
-  return [].concat.apply([], groups);
+  // the app keys chapters by URL: two uploads with the same URL would overwrite each other
+  var seen = {};
+  return [].concat.apply([], groups).filter(function (c) {
+    if (seen[c.url]) return false;
+    seen[c.url] = true;
+    return true;
+  });
 }
 
 function imageServers() {

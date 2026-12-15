@@ -75,12 +75,18 @@ const MIGRATIONS: &[&str] = &[
 /// for a title: the chosen translator's chapters, or - when none is chosen (or the
 /// choice no longer matches anything) - the source's default list, i.e. every
 /// chapter that is not an alternative translation of another one.
+///
+/// A chapter's `scanlator` may name several teams (`"A, B"`). A translator matches when it is
+/// one of those names, so choosing `A` also lists the chapters translated by `A` together with `B`
+/// (`', ' || scanlator || ', '` contains `', ' || translator || ', '`).
 const VISIBLE: &str = "(CASE
     WHEN (SELECT translator FROM manga WHERE id = c.manga_id) IS NULL
       OR NOT EXISTS (SELECT 1 FROM chapter x WHERE x.manga_id = c.manga_id
-                     AND x.scanlator = (SELECT translator FROM manga WHERE id = c.manga_id))
+                     AND instr(', ' || COALESCE(x.scanlator, '') || ', ',
+                               ', ' || (SELECT translator FROM manga WHERE id = c.manga_id) || ', ') > 0)
     THEN c.alt = 0
-    ELSE c.scanlator = (SELECT translator FROM manga WHERE id = c.manga_id)
+    ELSE instr(', ' || COALESCE(c.scanlator, '') || ', ',
+               ', ' || (SELECT translator FROM manga WHERE id = c.manga_id) || ', ') > 0
   END)";
 
 pub struct Database {
@@ -311,23 +317,41 @@ impl Database {
         Ok(rows)
     }
 
-    /// Translators that have at least one stored chapter, most chapters first.
+    /// Translators that have at least one stored chapter, most chapters first. A chapter that
+    /// several teams worked on (`"A, B"`) counts for each of them, so a team that mostly translates
+    /// together with partners is not listed with a single chapter.
     pub fn translators(&self, manga_id: i64) -> Result<Vec<TranslatorInfo>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT scanlator, COUNT(*) FROM chapter
              WHERE manga_id = ?1 AND scanlator IS NOT NULL AND scanlator != ''
-             GROUP BY scanlator ORDER BY COUNT(*) DESC, scanlator COLLATE NOCASE",
+             GROUP BY scanlator",
         )?;
         let rows = stmt
             .query_map(params![manga_id], |r| {
-                Ok(TranslatorInfo {
-                    name: r.get(0)?,
-                    chapter_count: r.get::<_, i64>(1)? as u32,
-                })
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        for (scanlator, n) in rows {
+            let mut seen: Vec<&str> = Vec::new();
+            for part in scanlator.split(", ").map(str::trim).filter(|p| !p.is_empty()) {
+                if !seen.contains(&part) {
+                    seen.push(part);
+                    *counts.entry(part.to_string()).or_default() += n;
+                }
+            }
+        }
+        let mut list: Vec<TranslatorInfo> = counts
+            .into_iter()
+            .map(|(name, chapter_count)| TranslatorInfo { name, chapter_count })
+            .collect();
+        list.sort_by(|a, b| {
+            b.chapter_count
+                .cmp(&a.chapter_count)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(list)
     }
 
     /// Picks the translator whose chapters are listed (`None` = source default).
@@ -428,8 +452,10 @@ impl Database {
              FROM chapter c JOIN manga m ON m.id = c.manga_id
              WHERE m.favorite = 1 AND c.date_fetch > m.date_added AND (CASE
                 WHEN m.translator IS NULL
-                  OR NOT EXISTS (SELECT 1 FROM chapter x WHERE x.manga_id = m.id AND x.scanlator = m.translator)
-                THEN c.alt = 0 ELSE c.scanlator = m.translator END)
+                  OR NOT EXISTS (SELECT 1 FROM chapter x WHERE x.manga_id = m.id
+                                 AND instr(', ' || COALESCE(x.scanlator, '') || ', ', ', ' || m.translator || ', ') > 0)
+                THEN c.alt = 0
+                ELSE instr(', ' || COALESCE(c.scanlator, '') || ', ', ', ' || m.translator || ', ') > 0 END)
              ORDER BY c.date_fetch DESC, c.date_upload DESC, c.source_order ASC LIMIT ?1",
         )?;
         let rows = stmt
@@ -661,5 +687,34 @@ mod tests {
         assert_eq!(db.chapters(id).unwrap().len(), 2);
         db.set_translator(id, None).unwrap();
         assert_eq!(db.chapters(id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn joint_translations_count_for_every_team() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.upsert_manga(&manga("/m/2", "Two")).unwrap();
+        let with = |n: u32, team: &str, alt: bool| ChapterInfo {
+            url: format!("/c/{n}/{team}"),
+            scanlator: Some(team.into()),
+            alt,
+            ..chapter(n)
+        };
+        let mut remote = vec![with(0, "A", false)];
+        for n in 1..=200 {
+            remote.push(with(n, "A, B", n % 2 == 0));
+            remote.push(with(n, "C", n % 2 == 1));
+        }
+        db.sync_chapters(id, &remote, 100).unwrap();
+        let t = db.translators(id).unwrap();
+        let count = |name: &str| t.iter().find(|x| x.name == name).unwrap().chapter_count;
+        assert_eq!((count("A"), count("B"), count("C")), (201, 200, 200));
+        // choosing A lists the solo and the joint uploads, B only the joint ones
+        db.set_translator(id, Some("A")).unwrap();
+        assert_eq!(db.chapters(id).unwrap().len(), 201);
+        db.set_translator(id, Some("B")).unwrap();
+        assert_eq!(db.chapters(id).unwrap().len(), 200);
+        // a stored combined name keeps working
+        db.set_translator(id, Some("A, B")).unwrap();
+        assert_eq!(db.chapters(id).unwrap().len(), 200);
     }
 }

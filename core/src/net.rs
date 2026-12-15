@@ -73,39 +73,92 @@ pub struct HttpResponse {
 
 pub struct HttpClient {
     client: reqwest::Client,
+    /// Last-resort client for flaky networks: HTTP/1.1 only and a fresh connection per request.
+    fallback: reqwest::Client,
     jar: std::sync::Arc<reqwest::cookie::Jar>,
     next_slot: Mutex<HashMap<String, Instant>>,
     min_interval: Duration,
 }
 
+/// Builds a client sharing `jar`. `conservative` = HTTP/1.1 only, no connection reuse.
+fn build_client(jar: &std::sync::Arc<reqwest::cookie::Jar>, conservative: bool) -> Result<reqwest::Client> {
+    let mut defaults = reqwest::header::HeaderMap::new();
+    defaults.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static(ACCEPT_HTML),
+    );
+    defaults.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static(ACCEPT_LANGUAGE),
+    );
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(defaults)
+        // Anti-bot cookies (DDoS-Guard, Anubis, DLE guard) and CSRF sessions
+        // must survive between the requests of one extension call and the next.
+        .cookie_provider(jar.clone())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .tcp_keepalive(Some(Duration::from_secs(30)));
+    builder = if conservative {
+        builder.http1_only().pool_max_idle_per_host(0)
+    } else {
+        // Keep-alive connections silently die while the app is in the background (iOS drops the
+        // sockets). A short idle timeout means we rarely try to reuse a dead one.
+        builder.pool_idle_timeout(Duration::from_secs(20))
+    };
+    Ok(builder.build()?)
+}
+
+/// Whether a failed attempt is worth repeating on a fresh connection.
+fn retryable(e: &reqwest::Error, idempotent: bool) -> bool {
+    // Timeouts are not repeated: they already cost the full timeout and would triple the wait.
+    if e.is_builder() || e.is_redirect() || e.is_status() || e.is_decode() || e.is_timeout() {
+        return false;
+    }
+    // A non-idempotent request may only be repeated when it provably never reached the server.
+    e.is_connect() || (idempotent && (e.is_request() || e.is_body()))
+}
+
+const ATTEMPTS: u32 = 3;
+
 impl HttpClient {
     pub fn new(min_interval: Duration) -> Result<Self> {
         let jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
-        let mut defaults = reqwest::header::HeaderMap::new();
-        defaults.insert(
-            reqwest::header::ACCEPT,
-            reqwest::header::HeaderValue::from_static(ACCEPT_HTML),
-        );
-        defaults.insert(
-            reqwest::header::ACCEPT_LANGUAGE,
-            reqwest::header::HeaderValue::from_static(ACCEPT_LANGUAGE),
-        );
-        let client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .default_headers(defaults)
-            // Anti-bot cookies (DDoS-Guard, Anubis, DLE guard) and CSRF sessions
-            // must survive between the requests of one extension call and the next.
-            .cookie_provider(jar.clone())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build()?;
+        let client = build_client(&jar, false)?;
+        let fallback = build_client(&jar, true)?;
         Ok(Self {
             client,
+            fallback,
             jar,
             next_slot: Mutex::new(HashMap::new()),
             min_interval,
         })
+    }
+
+    /// Sends a request, retrying transient network failures (stale keep-alive connections,
+    /// resets, handshake hiccups). The last attempt uses the conservative HTTP/1.1 client.
+    async fn send(
+        &self,
+        idempotent: bool,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let client = if attempt >= ATTEMPTS {
+                &self.fallback
+            } else {
+                &self.client
+            };
+            match build(client).send().await {
+                Ok(resp) => return Ok(resp),
+                Err(e) if attempt < ATTEMPTS && retryable(&e, idempotent) => {
+                    tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Stores a cookie (`name=value; Domain=...; Path=/`) for `url`. Used to hand the cookies
@@ -146,17 +199,27 @@ impl HttpClient {
             .to_uppercase()
             .parse::<reqwest::Method>()
             .map_err(|e| VelvetError::Network(e.to_string()))?;
-        let mut builder = self.client.request(method, &req.url);
-        for (k, v) in &req.headers {
-            builder = builder.header(k, v);
-        }
-        if needs_api_user_agent(&req.url) && !req.headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
-            builder = builder.header(reqwest::header::USER_AGENT, API_USER_AGENT);
-        }
-        if let Some(body) = req.body {
-            builder = builder.body(body);
-        }
-        let resp = builder.send().await?;
+        let api_ua =
+            needs_api_user_agent(&req.url) && !req.headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent"));
+        let idempotent = matches!(
+            method,
+            reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::OPTIONS
+        );
+        let resp = self
+            .send(idempotent, |client| {
+                let mut builder = client.request(method.clone(), &req.url);
+                for (k, v) in &req.headers {
+                    builder = builder.header(k, v);
+                }
+                if api_ua {
+                    builder = builder.header(reqwest::header::USER_AGENT, API_USER_AGENT);
+                }
+                if let Some(body) = &req.body {
+                    builder = builder.body(body.clone());
+                }
+                builder
+            })
+            .await?;
         let status = resp.status().as_u16();
         let url = resp.url().to_string();
         let headers = resp
@@ -194,15 +257,20 @@ impl HttpClient {
 
     /// Streams a response body to `dest` (written to a temp file, then renamed).
     pub async fn download(&self, url: &str, referer: Option<&str>, dest: &Path) -> Result<()> {
-        self.throttle(url).await;
-        let mut builder = self.client.get(url).header(reqwest::header::ACCEPT, ACCEPT_IMAGE);
-        if let Some(r) = referer {
-            builder = builder.header("Referer", r);
-        }
-        if needs_api_user_agent(url) {
-            builder = builder.header(reqwest::header::USER_AGENT, API_USER_AGENT);
-        }
-        let resp = builder.send().await?;
+        // Image CDNs are not rate limited (a grid of covers must not queue up behind a 250 ms
+        // per-host delay), so unlike `execute` this path skips `throttle`.
+        let resp = self
+            .send(true, |client| {
+                let mut builder = client.get(url).header(reqwest::header::ACCEPT, ACCEPT_IMAGE);
+                if let Some(r) = referer {
+                    builder = builder.header("Referer", r);
+                }
+                if needs_api_user_agent(url) {
+                    builder = builder.header(reqwest::header::USER_AGENT, API_USER_AGENT);
+                }
+                builder
+            })
+            .await?;
         if !resp.status().is_success() {
             return Err(VelvetError::Network(format!(
                 "HTTP {} for {}",
@@ -247,11 +315,15 @@ impl HttpClient {
     /// GET returning raw bytes (used to download extension payloads).
     pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         self.throttle(url).await;
-        let mut builder = self.client.get(url);
-        if needs_api_user_agent(url) {
-            builder = builder.header(reqwest::header::USER_AGENT, API_USER_AGENT);
-        }
-        let resp = builder.send().await?;
+        let resp = self
+            .send(true, |client| {
+                let mut builder = client.get(url);
+                if needs_api_user_agent(url) {
+                    builder = builder.header(reqwest::header::USER_AGENT, API_USER_AGENT);
+                }
+                builder
+            })
+            .await?;
         if !resp.status().is_success() {
             return Err(VelvetError::Network(format!(
                 "HTTP {} for {}",

@@ -26,15 +26,27 @@ function get(url) {
   return res;
 }
 
+// velvet.select() returns the INNER html of a node. A card is itself a link (<a class="cards__item">),
+// so looking for an <a> inside it finds nothing: use the node's own attributes first.
+function linkOf(c) {
+  if (c.attrs && c.attrs.href) return c;
+  return velvet.select(c.html, "a")[0] || null;
+}
+
 function cards(body) {
-  var mangas = velvet.select(body, ".cards .cards__item").map(function (c) {
-    var a = velvet.select(c.html, "a")[0];
-    var name = velvet.select(c.html, ".cards__name")[0];
-    if (!a || !name) return null;
+  var mangas = velvet.select(body, ".cards .cards__item, .cards a[href^='/manga/']").map(function (c) {
+    var a = linkOf(c);
+    if (!a || !a.attrs.href) return null;
+    var nameNode = velvet.select(c.html, ".cards__name")[0];
+    var im = velvet.select(c.html, "img")[0];
+    var name = (nameNode && nameNode.text) || (a.attrs.title || "").trim() || (im && im.attrs.alt) || "";
+    if (!name) return null;
     var p = path(a.attrs.href);
-    var slug = p.replace(/\/+$/, "").split("/").pop();
-    return { url: p, title: name.text, cover_url: BASE + "/img/manga/posters/" + slug + ".jpg" };
+    var slug = p.replace(/[?#].*$/, "").replace(/\/+$/, "").split("/").pop();
+    return { url: p, title: name.trim(), cover_url: BASE + "/img/manga/posters/" + slug + ".jpg" };
   }).filter(Boolean);
+  var seen = {};
+  mangas = mangas.filter(function (m) { if (seen[m.url]) return false; seen[m.url] = true; return true; });
   // A 200 page without any card list is an anti-bot interstitial, not an empty catalogue.
   if (!mangas.length && velvet.select(body, ".cards").length === 0 && !/Ничего не найдено|не найдено/i.test(body)) {
     throw verifyError("каталог не получен (страница-заглушка антибота)");

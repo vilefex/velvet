@@ -80,7 +80,8 @@ function chapterList(id) {
     (j.data || []).forEach(function (c) {
       var a = c.attributes;
       if (a.externalUrl || a.pages === 0) return; // not readable in-app
-      var group = rel(c, "scanlation_group")[0];
+      // a joint release lists every group; the app counts it for each of them
+      var groups = rel(c, "scanlation_group").map(function (g) { return g.attributes && g.attributes.name; }).filter(Boolean);
       var num = a.chapter ? parseFloat(a.chapter) : -1;
       var name = (a.volume ? "Vol. " + a.volume + " " : "") +
         (a.chapter ? "Ch. " + a.chapter : "Oneshot") + (a.title ? " - " + a.title : "");
@@ -91,7 +92,7 @@ function chapterList(id) {
         url: c.id,
         name: name,
         number: isNaN(num) ? -1 : num,
-        scanlator: group && group.attributes ? group.attributes.name : null,
+        scanlator: groups.length ? groups.join(", ") : null,
         date_upload: Date.parse(a.publishAt) || 0,
         alt: alt
       });
