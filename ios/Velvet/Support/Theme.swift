@@ -2,7 +2,8 @@ import UIKit
 
 enum Theme {
     static let accent = UIColor(red: 0.62, green: 0.25, blue: 0.86, alpha: 1)
-    static let coverAspect: CGFloat = 1.5
+    /// Covers are 2:3 (width : height) like in Mihon; every cover view derives its height from this.
+    static let coverAspect: CGFloat = 3.0 / 2.0
 }
 
 extension UIViewController {

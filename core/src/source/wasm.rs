@@ -174,6 +174,7 @@ mod tests {
         let host = Host {
             http: Arc::new(HttpClient::new(Duration::ZERO).unwrap()),
             handle: rt.handle().clone(),
+            settings: std::sync::Arc::new(crate::settings::Settings::default()),
         };
         let engine = WasmEngine::new(&module()).unwrap();
         let out = engine.call("popularManga", &serde_json::json!(1), &host).unwrap();

@@ -69,6 +69,13 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE manga ADD COLUMN translator TEXT;
     ALTER TABLE chapter ADD COLUMN alt INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v3: user settings (shown 18+ content, access tokens, ...) shared with extensions
+    r#"
+    CREATE TABLE setting (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
 ];
 
 /// SQL predicate (alias `c` = chapter row) selecting the chapters that are shown
@@ -352,6 +359,34 @@ impl Database {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         Ok(list)
+    }
+
+    /// Every stored user setting.
+    pub fn settings(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT key, value FROM setting")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Stores a setting; `None` removes it.
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        let conn = self.lock();
+        match value {
+            Some(v) => {
+                conn.execute(
+                    "INSERT INTO setting (key, value) VALUES (?1, ?2)
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    params![key, v],
+                )?;
+            }
+            None => {
+                conn.execute("DELETE FROM setting WHERE key = ?1", params![key])?;
+            }
+        }
+        Ok(())
     }
 
     /// Picks the translator whose chapters are listed (`None` = source default).

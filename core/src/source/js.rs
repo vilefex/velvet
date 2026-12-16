@@ -7,6 +7,7 @@
 //! * `velvet.fetch(urlOrRequest)` → `{status, url, headers, body}`
 //! * `velvet.select(html, cssSelector)` → `[{text, html, attrs}]`
 //! * `velvet.log(...)`
+//! * `velvet.settings` (user settings, string values) and `velvet.adult` (18+ content enabled)
 
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,9 @@ globalThis.velvet = {
     return res;
   },
   select: function (html, selector) { return JSON.parse(__velvet_select(html, selector)); },
-  log: function () {}
+  log: function () {},
+  settings: {},
+  adult: false
 };
 globalThis.__velvet_call = function (method, args) {
   var fn = globalThis[method];
@@ -77,6 +80,10 @@ impl ScriptEngine for JsEngine {
         let rt = self.runtime()?;
         let ctx = Context::full(&rt).map_err(js_err)?;
         let host = host.clone();
+        let settings_js = format!(
+            "velvet.settings = {}; velvet.adult = velvet.settings.adult === '1';",
+            host.settings.to_json()
+        );
         ctx.with(|ctx| -> std::result::Result<String, String> {
             let globals = ctx.globals();
             globals
@@ -99,6 +106,7 @@ impl ScriptEngine for JsEngine {
                 .map_err(|e| e.to_string())?;
 
             ctx.eval::<(), _>(PRELUDE).catch(&ctx).map_err(|e| e.to_string())?;
+            ctx.eval::<(), _>(settings_js).catch(&ctx).map_err(|e| e.to_string())?;
             ctx.eval::<(), _>(self.code.as_str())
                 .catch(&ctx)
                 .map_err(|e| e.to_string())?;
@@ -128,6 +136,7 @@ mod tests {
         let host = Host {
             http: Arc::new(HttpClient::new(Duration::ZERO).unwrap()),
             handle: rt.handle().clone(),
+            settings: Arc::new(crate::settings::Settings::default()),
         };
         (rt, host)
     }

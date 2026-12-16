@@ -9,6 +9,9 @@ function abs(u) {
 }
 function path(u) { return u.replace(/^https?:\/\/[^\/]+/, ""); }
 
+function adult() { return !!(velvet.settings && velvet.settings.adult === "1"); }
+function loginError(msg) { return new Error("MangaBuff: " + msg + " [[verify:" + BASE + "/login]]"); }
+
 function verifyError(msg) { return new Error("MangaBuff: " + msg + " [[verify:" + BASE + "/]]"); }
 
 function guarded(res) {
@@ -16,10 +19,17 @@ function guarded(res) {
   return /ddos-guard|__ddg|cf-chl|Just a moment|Checking your browser/i.test(b.substring(0, 4000)) && b.indexOf("cards__item") < 0 && b.indexOf("chapters__item") < 0;
 }
 
-function get(url) {
-  var res = velvet.fetch(url);
+function get(url, referer) {
+  var res = velvet.fetch(referer ? { url: url, headers: { "Referer": referer } } : url);
   var geo = (res.body || "").indexOf("restricted access from your current IP") >= 0;
   if (geo) throw new Error("MangaBuff: доступ с вашего IP закрыт (гео-блокировка DDoS-Guard). Нужен российский IP/VPN");
+  if (res.status === 401) {
+    // Guests get 401 from the reader. Warm the session up (cookies + CSRF) and retry once with a Referer;
+    // if the site still refuses, the chapter needs an account (adult / restricted titles).
+    try { velvet.fetch(BASE + "/"); } catch (e) { /* retry anyway */ }
+    res = velvet.fetch({ url: url, headers: { "Referer": referer || BASE + "/" } });
+    if (res.status === 401) throw loginError("для этой главы нужна авторизация (HTTP 401). Войдите в аккаунт в браузере и нажмите Done");
+  }
   if (res.status === 403 || res.status === 503 || guarded(res)) throw verifyError("сайт требует проверку браузера (DDoS-Guard)");
   if (res.status === 404) throw new Error("Контент недоступен (404). Возможно, нужна авторизация на сайте");
   if (res.status >= 400) throw new Error("MangaBuff: HTTP " + res.status);
@@ -56,7 +66,19 @@ function cards(body) {
 }
 
 function catalog(sort, page) {
-  return cards(get(BASE + "/manga?sort=" + sort + (page > 1 ? "&page=" + page : "")).body);
+  var base = BASE + "/manga?sort=" + sort + (page > 1 ? "&page=" + page : "");
+  var r = cards(get(base).body);
+  if (adult()) {
+    // 18+ titles are only listed through the age filter: add that list to the regular one
+    try {
+      var x = cards(get(base + "&age_rating%5B%5D=18%2B").body);
+      var seen = {};
+      r.mangas.forEach(function (m) { seen[m.url] = true; });
+      x.mangas.forEach(function (m) { if (!seen[m.url]) r.mangas.push(m); });
+      r.has_next = r.has_next || x.has_next;
+    } catch (e) { velvet.log("MangaBuff: 18+ list not loaded: " + e); }
+  }
+  return r;
 }
 
 function popularManga(page) { return catalog("real_views", page); }
@@ -106,26 +128,38 @@ function chapterNodes(html) {
   });
 }
 
+function loadOlder(res, url) {
+  var id = velvet.select(res.body, ".manga")[0].attrs["data-id"];
+  var token = velvet.select(res.body, "meta[name='csrf-token']")[0].attrs.content;
+  function post(tok) {
+    return velvet.fetch({ url: BASE + "/chapters/load", method: "POST", headers: {
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-CSRF-TOKEN": tok,
+      "X-Requested-With": "XMLHttpRequest", "Accept": "application/json", "Referer": BASE + url },
+      body: "manga_id=" + encodeURIComponent(id) });
+  }
+  var more = post(token);
+  if (more.status >= 400) { // stale CSRF token / session: take a fresh one from the home page and retry
+    var fresh = velvet.select(velvet.fetch(BASE + "/").body, "meta[name='csrf-token']")[0];
+    if (fresh) more = post(fresh.attrs.content);
+  }
+  if (more.status >= 400) throw new Error("HTTP " + more.status);
+  return chapterNodes(JSON.parse(more.body).content);
+}
+
 function chapterList(url) {
   var res = get(BASE + url);
   var out = chapterNodes(res.body);
   // The page only embeds the newest 100 chapters; the rest is loaded via a CSRF-protected POST.
   if (velvet.select(res.body, ".load-chapters-trigger").length) {
-    try {
-      var id = velvet.select(res.body, ".manga")[0].attrs["data-id"];
-      var token = velvet.select(res.body, "meta[name='csrf-token']")[0].attrs.content;
-      var more = velvet.fetch({ url: BASE + "/chapters/load", method: "POST", headers: {
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-CSRF-TOKEN": token,
-        "X-Requested-With": "XMLHttpRequest", "Referer": BASE + url },
-        body: "manga_id=" + encodeURIComponent(id) });
-      if (more.status < 400) out = out.concat(chapterNodes(JSON.parse(more.body).content));
-    } catch (e) { velvet.log("MangaBuff: older chapters not loaded: " + e); }
+    try { out = out.concat(loadOlder(res, url)); } catch (e) { velvet.log("MangaBuff: older chapters not loaded: " + e); }
   }
+  var seenUrl = {};
+  out = out.filter(function (c) { if (seenUrl[c.url]) return false; seenUrl[c.url] = true; return true; });
   return out;
 }
 
 function pageList(chapterUrl) {
-  var body = get(BASE + chapterUrl).body;
+  var body = get(BASE + chapterUrl, BASE + chapterUrl.replace(/\/[^\/]+\/[^\/]+\/?$/, "")).body;
   return velvet.select(body, ".reader__pages img").map(function (i) {
     return abs(i.attrs["data-src"] || i.attrs.src);
   }).filter(Boolean);

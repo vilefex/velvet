@@ -10,6 +10,7 @@ pub mod error;
 pub mod html;
 pub mod models;
 pub mod net;
+pub mod settings;
 pub mod source;
 
 use std::path::PathBuf;
@@ -25,6 +26,7 @@ pub use models::*;
 use cache::ImageCache;
 use db::Database;
 use net::HttpClient;
+use settings::{Settings, ADULT_KEY};
 use source::extensions::ExtensionManager;
 
 uniffi::setup_scaffolding!();
@@ -46,6 +48,7 @@ pub struct VelvetCore {
     db: Arc<Database>,
     http: Arc<HttpClient>,
     extensions: Arc<ExtensionManager>,
+    settings: Arc<Settings>,
     images: Arc<ImageCache>,
     prefetch: Arc<Semaphore>,
 }
@@ -61,7 +64,12 @@ impl VelvetCore {
         std::fs::create_dir_all(&data_dir)?;
         let http = Arc::new(HttpClient::new(Duration::from_millis(250))?);
         let db = Arc::new(Database::open(&data_dir.join("velvet.sqlite"))?);
-        let extensions = Arc::new(ExtensionManager::new(data_dir.join("extensions"), http.clone())?);
+        let settings = Arc::new(Settings::from_pairs(db.settings()?));
+        let extensions = Arc::new(ExtensionManager::new(
+            data_dir.join("extensions"),
+            http.clone(),
+            settings.clone(),
+        )?);
         let images = Arc::new(ImageCache::new(
             cache_dir.join("images"),
             IMAGE_CACHE_BYTES,
@@ -71,9 +79,34 @@ impl VelvetCore {
             db,
             http,
             extensions,
+            settings,
             images,
             prefetch: Arc::new(Semaphore::new(PREFETCH_CONCURRENCY)),
         }))
+    }
+
+    // -------------------------------------------------------------- settings
+
+    /// A stored user setting (`None` when unset).
+    pub fn setting(&self, key: String) -> Option<String> {
+        self.settings.get(&key)
+    }
+
+    /// Stores (or, with `None`, removes) a user setting. Extensions see it as `velvet.settings[key]`.
+    pub fn set_setting(&self, key: String, value: Option<String>) -> Result<()> {
+        self.db.set_setting(&key, value.as_deref())?;
+        self.settings.set(&key, value.as_deref());
+        Ok(())
+    }
+
+    /// Whether 18+ content is enabled (`velvet.adult` in extensions).
+    pub fn adult_enabled(&self) -> bool {
+        self.settings.get(ADULT_KEY).as_deref() == Some("1")
+    }
+
+    pub fn set_adult_enabled(&self, enabled: bool) -> Result<()> {
+        let value = if enabled { Some("1".to_string()) } else { None };
+        self.set_setting(ADULT_KEY.to_string(), value)
     }
 
     // ------------------------------------------------------------ extensions

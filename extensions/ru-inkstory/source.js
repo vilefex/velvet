@@ -139,28 +139,44 @@ function fmtNum(n) { return String(n).replace(/\.0$/, ""); }
 function chapterList(slug) {
   var book = getBook(slug);
   var list = serverFn(FN_CHAPTERS, book.id);
-  var order = {};
-  (list.branches || []).forEach(function (b, i) { order[b.id] = i; });
+  var order = {}, teams = {};
+  (list.branches || []).forEach(function (b, i) {
+    order[b.id] = i;
+    teams[b.id] = (b.publishers || []).map(function (p) { return (p.name || "").trim(); }).filter(Boolean).join(", ");
+  });
   function rank(c) { return order[c.branchId] === undefined ? 1e9 : order[c.branchId]; }
-  // group the uploads of one (volume, number); the branch the site lists first is the default
+  // One stable name per translation (branch); the per-chapter field is only a fallback. Without it a
+  // translator's chapters could be spread over several spellings and the picker would count them apart.
+  function team(c) { return teams[c.branchId] || (c.publisherNames || "").trim() || null; }
+  var chapters = list.chapters || [];
+  // Chapters of different translations are "the same chapter" when their number matches. Numbers are
+  // only combined with the volume when a translation repeats a number (numbering restarts per volume).
+  var perBranch = {}, byVolume = false;
+  chapters.forEach(function (c) {
+    var k = c.branchId + "|" + c.number;
+    if (perBranch[k]) byVolume = true;
+    perBranch[k] = true;
+  });
   var groups = {}, keys = [];
-  (list.chapters || []).forEach(function (c) {
-    var key = (c.volume === null || c.volume === undefined ? "" : c.volume) + "|" + c.number;
+  chapters.forEach(function (c) {
+    var key = (byVolume ? (c.volume === null || c.volume === undefined ? "" : c.volume) + "|" : "") + c.number;
     if (!groups[key]) { groups[key] = []; keys.push(key); }
     groups[key].push(c);
   });
   var out = [];
   keys.forEach(function (k) {
     var uploads = groups[k].slice().sort(function (a, b) { return rank(a) - rank(b); });
-    uploads.forEach(function (c, i) {
+    var primary = uploads[0].branchId; // the translation the site lists first is the default
+    uploads.forEach(function (c) {
       var name = [c.volume !== null && c.volume !== undefined ? "Том " + fmtNum(c.volume) : "", c.title || ""].join(" ").trim();
       out.push({
         url: c.id,
         name: name || "Глава " + fmtNum(c.number),
         number: c.number,
-        scanlator: (c.publisherNames || "").trim() || null,
+        scanlator: team(c),
         date_upload: Date.parse(c.createdAt) || 0,
-        alt: i > 0
+        // only another translation's upload is an alternative: a translation never hides its own chapters
+        alt: c.branchId !== primary
       });
     });
   });

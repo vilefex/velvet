@@ -2,7 +2,7 @@
   "id": "en.mangadex",
   "name": "MangaDex",
   "lang": "en",
-  "version": 3,
+  "version": 4,
   "base_url": "https://mangadex.org",
   "kind": "js",
   "entry": "source.js",

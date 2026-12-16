@@ -17,6 +17,7 @@ use crate::error::{Result, VelvetError};
 use crate::html::resolve_url;
 use crate::models::{RepoEntry, SourceInfo};
 use crate::net::HttpClient;
+use crate::settings::Settings;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -47,6 +48,7 @@ fn yes() -> bool {
 pub struct ExtensionManager {
     dir: PathBuf,
     http: Arc<HttpClient>,
+    settings: Arc<Settings>,
     sources: RwLock<HashMap<String, Arc<dyn Source>>>,
 }
 
@@ -60,11 +62,12 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl ExtensionManager {
-    pub fn new(dir: PathBuf, http: Arc<HttpClient>) -> Result<Self> {
+    pub fn new(dir: PathBuf, http: Arc<HttpClient>, settings: Arc<Settings>) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let manager = Self {
             dir,
             http,
+            settings,
             sources: RwLock::new(HashMap::new()),
         };
         manager.load_all();
@@ -121,12 +124,14 @@ impl ExtensionManager {
                     info,
                     Arc::new(JsEngine::new(code)?),
                     self.http.clone(),
+                    self.settings.clone(),
                 )))
             }
             "wasm" => Ok(Arc::new(ScriptSource::new(
                 info,
                 Arc::new(WasmEngine::new(payload)?),
                 self.http.clone(),
+                self.settings.clone(),
             ))),
             other => Err(VelvetError::Extension(format!("unknown extension kind `{other}`"))),
         }
@@ -213,7 +218,12 @@ mod tests {
     use std::time::Duration;
 
     fn manager(dir: &std::path::Path) -> ExtensionManager {
-        ExtensionManager::new(dir.to_path_buf(), Arc::new(HttpClient::new(Duration::ZERO).unwrap())).unwrap()
+        ExtensionManager::new(
+            dir.to_path_buf(),
+            Arc::new(HttpClient::new(Duration::ZERO).unwrap()),
+            Arc::new(Settings::default()),
+        )
+        .unwrap()
     }
 
     const MANIFEST: &str = r#"{"id":"demo.js","name":"Demo","lang":"en","base_url":"https://x.test","kind":"js"}"#;

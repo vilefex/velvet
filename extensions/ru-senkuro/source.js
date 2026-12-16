@@ -31,8 +31,18 @@ function toManga(m) {
     cover_url: m.cover && m.cover.original ? m.cover.original.url : null };
 }
 
+function adult() { return !!(velvet.settings && velvet.settings.adult === "1"); }
+
 function search(vars) {
-  var d = gql("searchTachiyomiManga", Q_SEARCH, vars);
+  var d;
+  if (adult()) {
+    // 18+ switch on: ask for every rating explicitly; fall back to the plain query if the API refuses the filter
+    var wide = {};
+    Object.keys(vars).forEach(function (k) { wide[k] = vars[k]; });
+    wide.rating = { include: ["GENERAL", "SENSITIVE", "QUESTIONABLE", "EXPLICIT"] };
+    try { d = gql("searchTachiyomiManga", Q_SEARCH, wide); } catch (e) { d = null; }
+  }
+  if (!d) d = gql("searchTachiyomiManga", Q_SEARCH, vars);
   var mangas = d.mangaTachiyomiSearch.mangas.map(toManga);
   return { mangas: mangas, has_next: mangas.length >= PAGE };
 }

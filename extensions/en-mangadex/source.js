@@ -3,7 +3,11 @@ var API = "https://api.mangadex.org";
 var COVERS = "https://uploads.mangadex.org/covers";
 var LANG = "en";
 var PAGE = 20;
-var RATINGS = "&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica";
+function adult() { return !!(velvet.settings && velvet.settings.adult === "1"); }
+// "pornographic" is only requested with the 18+ switch on
+function ratings() {
+  return "&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica" + (adult() ? "&contentRating[]=pornographic" : "");
+}
 
 function getJson(url) {
   // MangaDex rejects browser User-Agents on the API, so identify as a plain client.
@@ -40,7 +44,7 @@ function listing(query, page) {
   var offset = (page - 1) * PAGE;
   var url = API + "/manga?limit=" + PAGE + "&offset=" + offset +
     "&includes[]=cover_art&hasAvailableChapters=true&availableTranslatedLanguage[]=" + LANG +
-    RATINGS + query;
+    ratings() + query;
   var j = getJson(url);
   return { mangas: (j.data || []).map(toManga), has_next: offset + PAGE < (j.total || 0) };
 }
@@ -74,7 +78,7 @@ function chapterList(id) {
   var offset = 0, limit = 500, total = 1;
   while (offset < total && offset < 10000) {
     var j = getJson(API + "/manga/" + id + "/feed?limit=" + limit + "&offset=" + offset +
-      "&translatedLanguage[]=" + LANG + "&includes[]=scanlation_group" + RATINGS +
+      "&translatedLanguage[]=" + LANG + "&includes[]=scanlation_group" + ratings() +
       "&order[volume]=desc&order[chapter]=desc&order[publishAt]=desc");
     total = j.total || 0;
     (j.data || []).forEach(function (c) {

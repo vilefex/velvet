@@ -2,7 +2,7 @@
   "id": "ru.senkuro",
   "name": "Senkuro",
   "lang": "ru",
-  "version": 1,
+  "version": 2,
   "base_url": "https://senkuro.com",
   "kind": "js",
   "entry": "source.js",

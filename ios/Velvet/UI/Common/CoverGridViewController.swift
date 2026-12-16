@@ -95,24 +95,41 @@ class CoverGridViewController: UIViewController, UICollectionViewDelegate, UICol
     // MARK: Layout
 
     private func makeLayout() -> UICollectionViewLayout {
-        UICollectionViewCompositionalLayout { [weak self] _, env in
-            let width = env.container.effectiveContentSize.width
-            let spacing: CGFloat = 10
-            let inset: CGFloat = 12
-            let columns = max(2, Int((width - inset * 2) / 120))
-            let itemWidth = (width - inset * 2 - spacing * CGFloat(columns - 1)) / CGFloat(columns)
-            let itemHeight = (itemWidth * Theme.coverAspect).rounded()
-            self?.prefetchWidth = itemWidth
+        let layout = CoverGridLayout()
+        layout.onItemWidth = { [weak self] width in self?.prefetchWidth = width }
+        return layout
+    }
+}
 
-            let item = NSCollectionLayoutItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .fractionalHeight(1)))
-            let group = NSCollectionLayoutGroup.horizontal(
-                layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .absolute(itemHeight)),
-                repeatingSubitem: item, count: columns)
-            group.interItemSpacing = .fixed(spacing)
-            let section = NSCollectionLayoutSection(group: group)
-            section.interGroupSpacing = spacing
-            section.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: inset, bottom: 16, trailing: inset)
-            return section
+/// Cover grid with strict 2:3 cells (like Mihon). The item size is recomputed from the collection view's
+/// real width on every layout pass, so the cells can never end up with another proportion.
+final class CoverGridLayout: UICollectionViewFlowLayout {
+    var onItemWidth: ((CGFloat) -> Void)?
+
+    override init() {
+        super.init()
+        minimumInteritemSpacing = 10
+        minimumLineSpacing = 10
+        sectionInset = UIEdgeInsets(top: 8, left: 12, bottom: 16, right: 12)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func prepare() {
+        if let cv = collectionView {
+            let usable = cv.bounds.width - cv.adjustedContentInset.left - cv.adjustedContentInset.right
+                - sectionInset.left - sectionInset.right
+            if usable > 0 {
+                let columns = max(2, Int((usable + minimumInteritemSpacing) / (120 + minimumInteritemSpacing)))
+                let width = floor((usable - minimumInteritemSpacing * CGFloat(columns - 1)) / CGFloat(columns))
+                itemSize = CGSize(width: width, height: (width * Theme.coverAspect).rounded())
+                onItemWidth?(width)
+            }
         }
+        super.prepare()
+    }
+
+    override func shouldInvalidateLayout(forBoundsChange newBounds: CGRect) -> Bool {
+        newBounds.width != collectionView?.bounds.width
     }
 }

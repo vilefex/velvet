@@ -15,12 +15,14 @@ use super::Source;
 use crate::error::{Result, VelvetError};
 use crate::models::*;
 use crate::net::{HttpClient, HttpRequest};
+use crate::settings::Settings;
 
 /// Capabilities handed to a running script.
 #[derive(Clone)]
 pub struct Host {
     pub http: Arc<HttpClient>,
     pub handle: Handle,
+    pub settings: Arc<Settings>,
 }
 
 impl Host {
@@ -45,6 +47,7 @@ pub struct ScriptSource {
     info: SourceInfo,
     engine: Arc<dyn ScriptEngine>,
     http: Arc<HttpClient>,
+    settings: Arc<Settings>,
 }
 
 #[derive(Deserialize)]
@@ -55,8 +58,18 @@ enum RawPage {
 }
 
 impl ScriptSource {
-    pub fn new(info: SourceInfo, engine: Arc<dyn ScriptEngine>, http: Arc<HttpClient>) -> Self {
-        Self { info, engine, http }
+    pub fn new(
+        info: SourceInfo,
+        engine: Arc<dyn ScriptEngine>,
+        http: Arc<HttpClient>,
+        settings: Arc<Settings>,
+    ) -> Self {
+        Self {
+            info,
+            engine,
+            http,
+            settings,
+        }
     }
 
     async fn invoke<T: DeserializeOwned + Send + 'static>(&self, method: &'static str, args: Value) -> Result<T> {
@@ -64,6 +77,7 @@ impl ScriptSource {
         let host = Host {
             http: self.http.clone(),
             handle: Handle::current(),
+            settings: self.settings.clone(),
         };
         let raw = tokio::task::spawn_blocking(move || engine.call(method, &args, &host))
             .await

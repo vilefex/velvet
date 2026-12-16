@@ -45,7 +45,7 @@ Define these globals (synchronous, return JSON-able values):
 | `chapterList(url)` | `[{ url, name, number?, scanlator?, date_upload? }]` (newest first) |
 | `pageList(chapterUrl)` | `["https://…/1.jpg", …]` |
 
-Host API: `velvet.fetch(urlOrRequest)`, `velvet.select(html, css)`, `velvet.log(...)`.
+Host API: `velvet.fetch(urlOrRequest)`, `velvet.select(html, css)`, `velvet.log(...)`, `velvet.settings`, `velvet.adult`.
 Every call runs in a fresh sandbox with a 64 MiB heap and a 60 s time limit.
 Manga objects: `{ url, title, cover_url?, author?, artist?, description?, genres?, status? }`
 where `status` is `ongoing | completed | hiatus | cancelled | unknown`.
@@ -82,3 +82,12 @@ Some sites sit behind an anti-bot page that only a real browser can pass. Throw 
 ends with `[[verify:https://site/]]`; the app strips the marker and offers **Open browser**. The cookies
 obtained there are handed to the HTTP client (which also keeps a cookie jar between calls), so the next
 request goes through.
+
+## Settings and 18+ content
+
+*More → Show 18+ content* is stored in the core and handed to every call: `velvet.adult` is `true` when it is on,
+`velvet.settings` holds all stored settings (strings; the switch itself is `settings.adult === "1"`). Extensions are
+expected to list and open adult titles only when it is on (MangaLib adds SlashLib/HentaiLib, MangaDex adds
+`pornographic`, MangaBuff adds its 18+ list, Senkuro asks for every rating). Extensions may define their own keys, e.g.
+MangaLib reads `ru.mangalib.token` (an access token, needed to read SlashLib/HentaiLib chapters). From Swift:
+`core.adultEnabled()`, `core.setAdultEnabled(enabled:)`, `core.setting(key:)`, `core.setSetting(key:value:)`.
