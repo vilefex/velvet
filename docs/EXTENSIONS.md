@@ -88,6 +88,8 @@ request goes through.
 *More → Show 18+ content* is stored in the core and handed to every call: `velvet.adult` is `true` when it is on,
 `velvet.settings` holds all stored settings (strings; the switch itself is `settings.adult === "1"`). Extensions are
 expected to list and open adult titles only when it is on (MangaLib adds SlashLib/HentaiLib, MangaDex adds
-`pornographic`, MangaBuff adds its 18+ list, Senkuro asks for every rating). Extensions may define their own keys, e.g.
+`pornographic`, MangaBuff adds its 18+ list, Senkuro adds the adult site Senkognito, InkStory adds the adult site PureManga, ReadManga adds the 18+ GroupLe site SeiManga).
+Extensions that merge a sister site tag its titles and chapters with a URL prefix (`g~`, `pm~`, `/sei~`) so later calls know which host to ask.
+If a site only shows 18+ pages to signed-in users, throw an error that ends with `[[verify:https://site/login]]` (see *Browser checks*) instead of a plain 404 message. Extensions may define their own keys, e.g.
 MangaLib reads `ru.mangalib.token` (an access token, needed to read SlashLib/HentaiLib chapters). From Swift:
 `core.adultEnabled()`, `core.setAdultEnabled(enabled:)`, `core.setting(key:)`, `core.setSetting(key:value:)`.

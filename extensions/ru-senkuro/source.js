@@ -1,6 +1,12 @@
 // Senkuro (Russian) - GraphQL API used by the site's "tachiyomi" endpoints.
-var SITE = "https://senkuro.com";
-var GQL = "https://api.senkuro.com/graphql";
+// senkuro.com never serves 18+ through that API (the extension is "safe"); the adult catalogue lives on the sister
+// site Senkognito, which speaks the very same API with its own App-Id. With "Show 18+ content" on, Senkognito's
+// catalogue is merged into the lists. Its titles and chapters carry the "g~" prefix so later calls know the host.
+var HOSTS = {
+  "": { site: "https://senkuro.com", gql: "https://api.senkuro.com/graphql", app: "4026531840100" },
+  "g~": { site: "https://senkognito.com", gql: "https://api.senkognito.com/graphql", app: "5033164800100" }
+};
+var ADULT = "g~";
 var PAGE = 10;
 var SEP = ",,";
 
@@ -9,11 +15,12 @@ var Q_DETAILS = "query fetchTachiyomiManga($mangaId: ID!) { mangaTachiyomiInfo(m
 var Q_CHAPTERS = "query fetchTachiyomiChapters($mangaId: ID!) { mangaTachiyomiChapters(mangaId: $mangaId) { message chapters { id slug branchId name teamIds number volume createdAt updatedAt } teams { id slug name } } }";
 var Q_PAGES = "query fetchTachiyomiChapterPages($mangaId: ID!, $chapterId: ID!) { mangaTachiyomiChapterPages(mangaId: $mangaId, chapterId: $chapterId) { pages { url } } }";
 
-function gql(op, query, variables) {
-  var res = velvet.fetch({ url: GQL, method: "POST", headers: {
+function gql(op, query, variables, pfx) {
+  var h = HOSTS[pfx || ""];
+  var res = velvet.fetch({ url: h.gql, method: "POST", headers: {
     "Content-Type": "application/json", "Accept": "application/json",
-    "App-Id": "4026531840100", "App-Version": "060626",
-    "Origin": SITE, "Referer": SITE + "/" },
+    "App-Id": h.app, "App-Version": "060626",
+    "Origin": h.site, "Referer": h.site + "/" },
     body: JSON.stringify({ operationName: op, query: query, variables: variables }) });
   if (res.status >= 400) throw new Error("Senkuro: HTTP " + res.status);
   var j = JSON.parse(res.body);
@@ -26,25 +33,47 @@ function pickTitle(m) {
   return by("RU") || by("EN") || ((m.titles || [])[0] || {}).content || (m.originalName && m.originalName.content) || m.slug;
 }
 
-function toManga(m) {
-  return { url: m.id + SEP + m.slug, title: pickTitle(m),
+function toManga(m, pfx) {
+  return { url: (pfx || "") + m.id + SEP + m.slug, title: pickTitle(m),
     cover_url: m.cover && m.cover.original ? m.cover.original.url : null };
 }
 
 function adult() { return !!(velvet.settings && velvet.settings.adult === "1"); }
 
+// "g~<id>,,<slug>[,,<chapterId>,,<chapterSlug>]" -> host prefix and the parts
+function parse(url) {
+  var pfx = url.indexOf(ADULT) === 0 ? ADULT : "";
+  return { pfx: pfx, p: url.substring(pfx.length).split(SEP) };
+}
+
+function searchAt(vars, pfx) {
+  var d = gql("searchTachiyomiManga", Q_SEARCH, vars, pfx);
+  return d.mangaTachiyomiSearch.mangas.map(function (m) { return toManga(m, pfx); });
+}
+
 function search(vars) {
-  var d;
+  var a = searchAt(vars, "");
+  var out = a;
+  var more = a.length >= PAGE;
   if (adult()) {
-    // 18+ switch on: ask for every rating explicitly; fall back to the plain query if the API refuses the filter
-    var wide = {};
-    Object.keys(vars).forEach(function (k) { wide[k] = vars[k]; });
-    wide.rating = { include: ["GENERAL", "SENSITIVE", "QUESTIONABLE", "EXPLICIT"] };
-    try { d = gql("searchTachiyomiManga", Q_SEARCH, wide); } catch (e) { d = null; }
+    try {
+      var b = searchAt(vars, ADULT);
+      more = more || b.length >= PAGE;
+      // interleave both catalogues; a title present on both sites is listed once
+      var seen = {};
+      out = [];
+      for (var i = 0; i < Math.max(a.length, b.length); i++) {
+        [a[i], b[i]].forEach(function (m) {
+          if (!m) return;
+          var key = m.title.toLowerCase();
+          if (seen[key]) return;
+          seen[key] = true;
+          out.push(m);
+        });
+      }
+    } catch (e) { velvet.log("Senkuro: 18+ list not loaded: " + e); }
   }
-  if (!d) d = gql("searchTachiyomiManga", Q_SEARCH, vars);
-  var mangas = d.mangaTachiyomiSearch.mangas.map(toManga);
-  return { mangas: mangas, has_next: mangas.length >= PAGE };
+  return { mangas: out, has_next: more };
 }
 
 function popularManga(page) {
@@ -59,10 +88,10 @@ var TYPES = { MANGA: "Манга", MANHWA: "Манхва", MANHUA: "Маньху
 var AGES = { GENERAL: "0+", SENSITIVE: "12+", QUESTIONABLE: "16+", EXPLICIT: "18+" };
 
 function mangaDetails(url) {
-  var id = url.split(SEP)[0];
-  var m = gql("fetchTachiyomiManga", Q_DETAILS, { mangaId: id }).mangaTachiyomiInfo;
+  var u = parse(url);
+  var m = gql("fetchTachiyomiManga", Q_DETAILS, { mangaId: u.p[0] }, u.pfx).mangaTachiyomiInfo;
   if (!m) throw new Error("Senkuro: не найдено");
-  var out = toManga(m);
+  var out = toManga(m, u.pfx);
   var staff = m.mainStaff || [];
   function who(roles) {
     return staff.filter(function (s) { return s.roles.some(function (r) { return roles.indexOf(r) >= 0; }); })
@@ -86,8 +115,8 @@ function mangaDetails(url) {
 }
 
 function chapterList(url) {
-  var id = url.split(SEP)[0];
-  var d = gql("fetchTachiyomiChapters", Q_CHAPTERS, { mangaId: id }).mangaTachiyomiChapters;
+  var u = parse(url);
+  var d = gql("fetchTachiyomiChapters", Q_CHAPTERS, { mangaId: u.p[0] }, u.pfx).mangaTachiyomiChapters;
   var teams = {};
   (d.teams || []).forEach(function (t) { teams[t.id] = t.name; });
   var seen = {}, list = [];
@@ -112,7 +141,7 @@ function chapterList(url) {
 }
 
 function pageList(chapterUrl) {
-  var p = chapterUrl.split(SEP);
-  var d = gql("fetchTachiyomiChapterPages", Q_PAGES, { mangaId: p[0], chapterId: p[2] });
+  var u = parse(chapterUrl), p = u.p;
+  var d = gql("fetchTachiyomiChapterPages", Q_PAGES, { mangaId: p[0], chapterId: p[2] }, u.pfx);
   return d.mangaTachiyomiChapterPages.pages.map(function (x) { return x.url; });
 }

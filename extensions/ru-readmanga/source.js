@@ -4,6 +4,14 @@
 var MIRRORS = ["https://a.zazaza.me", "https://1.readmanga.club", "https://readmanga.live", "https://1.readmanga.io"];
 var BASE = MIRRORS[0];
 var STEP = 50;
+// 18+ GroupLe sister site (SeiManga: the same engine, JSON catalogue and reader). With "Show 18+ content" on its
+// catalogue is merged into the lists; its titles and chapters carry the "/sei~" path prefix so later calls know
+// which site to ask.
+var ADULT_MIRRORS = ["https://1.seimanga.me"];
+var SEI = "/sei~";
+var PFX = "";
+
+function adult() { return !!(velvet.settings && velvet.settings.adult === "1"); }
 
 function abs(u) {
   if (!u) return null;
@@ -16,35 +24,52 @@ function host(u) { var m = /^https?:\/\/([^\/]+)/.exec(u || ""); return m ? m[1]
 
 // GET `p` (a path) from the first mirror that serves it. Returns the body and remembers the mirror in BASE.
 function get(p, json) {
+  var mirrors = MIRRORS;
+  if (p.indexOf(SEI) === 0) { mirrors = ADULT_MIRRORS; p = p.substring(SEI.length); PFX = SEI; BASE = mirrors[0]; }
   var firstErr = null;
-  for (var i = 0; i < MIRRORS.length; i++) {
+  for (var i = 0; i < mirrors.length; i++) {
     var res;
     try {
-      res = velvet.fetch({ url: MIRRORS[i] + p, headers: json ? { "Accept": "application/json, text/plain, */*" } : {} });
+      res = velvet.fetch({ url: mirrors[i] + p, headers: json ? { "Accept": "application/json, text/plain, */*" } : {} });
     } catch (e) { firstErr = firstErr || e; continue; }
     // redirected to another site/mirror (domain change or a parking page): not usable
-    if (host(res.url) && host(res.url) !== host(MIRRORS[i])) { firstErr = firstErr || new Error("ReadManga: " + MIRRORS[i] + " перенаправляет на " + res.url); continue; }
+    if (host(res.url) && host(res.url) !== host(mirrors[i])) { firstErr = firstErr || new Error("ReadManga: " + mirrors[i] + " перенаправляет на " + res.url); continue; }
     // GroupLe answers some real pages (readers, adult titles before the "mtr" cookie is set) with HTTP 404
     // but a complete body, so judge by content, not just by status.
     var page404 = res.status === 404 && /item-row|chapter-link|rm_h\.reader|cr-hero/.test(res.body || "");
-    if ((res.status === 200 && (json || res.body.indexOf("<html") >= 0 || res.body.indexOf("<!DOCTYPE") >= 0)) || page404) { BASE = MIRRORS[i]; return res.body; }
+    if ((res.status === 200 && (json || res.body.indexOf("<html") >= 0 || res.body.indexOf("<!DOCTYPE") >= 0)) || page404) { BASE = mirrors[i]; return res.body; }
     var err = res.status === 404 ? new Error("Страница недоступна (404). Возможно, нужна авторизация на сайте")
-      : new Error("ReadManga: HTTP " + res.status + " (" + MIRRORS[i] + ")");
+      : new Error("ReadManga: HTTP " + res.status + " (" + mirrors[i] + ")");
     firstErr = firstErr || err;
   }
   throw firstErr || new Error("ReadManga: ни одно зеркало не отвечает");
 }
 
-function catalog(sort, query, page) {
-  var url = "/api/catalog/search?offset=" + STEP * (page - 1) + "&sortType=" + sort +
+function catalogAt(prefix, sort, query, page) {
+  var url = prefix + "/api/catalog/search?offset=" + STEP * (page - 1) + "&sortType=" + sort +
     (query ? "&q=" + encodeURIComponent(query) : "");
   var j = JSON.parse(get(url, true));
   return {
     mangas: (j.list || []).map(function (m) {
-      return { url: "/" + m.elementId.linkName, title: m.name, cover_url: m.picUrl || null };
+      return { url: prefix + "/" + m.elementId.linkName, title: m.name, cover_url: m.picUrl || null };
     }),
     has_next: j.offset + j.limit < j.total
   };
+}
+
+function catalog(sort, query, page) {
+  var r = catalogAt("", sort, query, page);
+  if (adult()) {
+    try {
+      var x = catalogAt(SEI, sort, query, page), out = [];
+      for (var i = 0; i < Math.max(r.mangas.length, x.mangas.length); i++) {
+        if (i < r.mangas.length) out.push(r.mangas[i]);
+        if (i < x.mangas.length) out.push(x.mangas[i]);
+      }
+      r = { mangas: out, has_next: r.has_next || x.has_next };
+    } catch (e) { velvet.log("ReadManga: 18+ list not loaded: " + e); }
+  }
+  return r;
 }
 
 function popularManga(page) { return catalog("RATING", "", page); }
@@ -107,6 +132,7 @@ function ruDate(s) {
 
 function chapterList(url) {
   var body = get(url);
+  url = url.indexOf(SEI) === 0 ? url.substring(SEI.length) : url;
   if (body.indexOf("Запрещена публикация произведения по копирайту") >= 0) throw new Error("Лицензировано - главы удалены по требованию правообладателя");
   var hash = body.match(/user_hash.+'(.+)'/);
   var qs = hash ? "?d=" + hash[1] + "&mtr=true" : "?mtr=true";
@@ -119,7 +145,7 @@ function chapterList(url) {
     var num = parseFloat(title.attrs["data-num"]) / 10;
     var dates = velvet.select(row.html, "td.d-none");
     out.push({
-      url: path(link.attrs.href) + qs,
+      url: PFX + path(link.attrs.href) + qs,
       name: link.text,
       number: isNaN(num) ? -1 : num,
       scanlator: scanlators(link.attrs.title),
@@ -152,7 +178,7 @@ function fallbackChapters(body, url, qs) {
     var n = /([\d.]+)$/.exec(m[1]);
     var row = a.html;
     out.push({
-      url: p + qs,
+      url: PFX + p + qs,
       name: (a.text || "").trim() || p.split("/").slice(-2).join(" / "),
       number: n ? parseFloat(n[1]) : -1,
       scanlator: scanlators(a.attrs.title),

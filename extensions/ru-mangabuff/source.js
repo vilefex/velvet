@@ -19,6 +19,14 @@ function guarded(res) {
   return /ddos-guard|__ddg|cf-chl|Just a moment|Checking your browser/i.test(b.substring(0, 4000)) && b.indexOf("cards__item") < 0 && b.indexOf("chapters__item") < 0;
 }
 
+// 18+ titles answer guests with a stub page ("Доступ ограничен 18+ ... только авторизованные пользователи")
+// or with a bare HTTP 404: both mean "sign in", not "the title is gone".
+function adultGate(res) {
+  var b = res.body || "";
+  if (b.indexOf("cards__item") >= 0 || b.indexOf("chapters__item") >= 0 || b.indexOf("reader__pages") >= 0) return false;
+  return /Доступ ограничен 18\+|только авторизованные пользователи/i.test(b);
+}
+
 function get(url, referer) {
   var res = velvet.fetch(referer ? { url: url, headers: { "Referer": referer } } : url);
   var geo = (res.body || "").indexOf("restricted access from your current IP") >= 0;
@@ -31,7 +39,12 @@ function get(url, referer) {
     if (res.status === 401) throw loginError("для этой главы нужна авторизация (HTTP 401). Войдите в аккаунт в браузере и нажмите Done");
   }
   if (res.status === 403 || res.status === 503 || guarded(res)) throw verifyError("сайт требует проверку браузера (DDoS-Guard)");
-  if (res.status === 404) throw new Error("Контент недоступен (404). Возможно, нужна авторизация на сайте");
+  if (adultGate(res)) throw loginError("контент 18+ доступен только авторизованным пользователям. Войдите в аккаунт в браузере и нажмите Done");
+  if (res.status === 404) {
+    // Guests get a bare 404 for adult titles/chapters. Offer the browser login; a title that was really removed
+    // simply stays unavailable after signing in.
+    throw loginError("страница недоступна (404) - тайтл 18+ или удалён. Войдите в аккаунт в браузере и нажмите Done");
+  }
   if (res.status >= 400) throw new Error("MangaBuff: HTTP " + res.status);
   return res;
 }

@@ -3,6 +3,11 @@
 // core de-obfuscates them while downloading (core/src/net.rs). Every translator's upload is listed;
 // the first one per chapter is the default, the others are marked `alt` and are picked in the app.
 var BASE = "https://inkstory.net";
+// 18+ (erotica / pornography) is not served on inkstory.net at all: it lives on the sister site PureManga that runs
+// the very same API. With "Show 18+ content" on, its adult catalogue is merged into the lists. Its titles and chapters
+// carry the "pm~" prefix so every later call knows which host to ask.
+var ADULT_BASE = "https://puremanga.me";
+var PM = "pm~";
 var SIZE = 40;
 var FN_CATALOGUE = "5e920c6f2538a89f74b8cc297001d862340f690c4684e8ab6c14522960998b2e";
 var FN_BOOK = "f1eb190aebb53f98ebd70df7ef5ec57105819b52503dba8d8943811d2bced2f2";
@@ -61,12 +66,18 @@ function serovalResult(root) {
   throw new Error("InkStory: server error");
 }
 
-function serverFn(id, data) {
-  var url = BASE + "/_serverFn/" + id + "?payload=" + encodeURIComponent(serovalPayload(data));
+function adult() { return !!(velvet.settings && velvet.settings.adult === "1"); }
+function hostOf(u) {
+  return u.indexOf(PM) === 0 ? { base: ADULT_BASE, pfx: PM, id: u.substring(PM.length) } : { base: BASE, pfx: "", id: u };
+}
+
+function serverFn(id, data, base) {
+  base = base || BASE;
+  var url = base + "/_serverFn/" + id + "?payload=" + encodeURIComponent(serovalPayload(data));
   var res = velvet.fetch({ url: url, headers: { "Accept": "application/json", "x-tsr-serverFn": "true" } });
   if (res.status >= 400) throw new Error("InkStory: HTTP " + res.status);
   var body = res.body;
-  if (body.charAt(0) !== "{") throw new Error("InkStory: сайт показал проверку Anubis. Пройдите её в браузере и повторите. [[verify:" + BASE + "/]]");
+  if (body.charAt(0) !== "{") throw new Error("InkStory: сайт показал проверку Anubis. Пройдите её в браузере и повторите. [[verify:" + base + "/]]");
   return serovalResult(JSON.parse(body));
 }
 
@@ -76,11 +87,34 @@ function bookTitle(b) {
   return n.ru || n.en || n.original || b.slug;
 }
 
-function toManga(b) { return { url: b.slug, title: bookTitle(b), cover_url: b.poster || null }; }
+function toManga(b, pfx) { return { url: (pfx || "") + b.slug, title: bookTitle(b), cover_url: b.poster || null }; }
+
+function catalogueAt(base, pfx, input, page) {
+  var r = serverFn(FN_CATALOGUE, input, base);
+  return { mangas: (r.books || []).map(function (b) { return toManga(b, pfx); }), has_next: page * SIZE < (r.total || 0) };
+}
+
+function interleave(a, b) {
+  var out = [];
+  for (var i = 0; i < Math.max(a.length, b.length); i++) {
+    if (i < a.length) out.push(a[i]);
+    if (i < b.length) out.push(b[i]);
+  }
+  return out;
+}
 
 function catalogue(input, page) {
-  var r = serverFn(FN_CATALOGUE, input);
-  return { mangas: (r.books || []).map(toManga), has_next: page * SIZE < (r.total || 0) };
+  var out = catalogueAt(BASE, "", input, page);
+  if (adult()) {
+    try {
+      var wide = {};
+      Object.keys(input).forEach(function (k) { wide[k] = input[k]; });
+      wide.contentStatus = ["EROTIC", "PORNOGRAPHIC"]; // the SAFE / UNSAFE titles are already in the regular list
+      var x = catalogueAt(ADULT_BASE, PM, wide, page);
+      out = { mangas: interleave(out.mangas, x.mangas), has_next: out.has_next || x.has_next };
+    } catch (e) { velvet.log("InkStory: 18+ list not loaded: " + e); }
+  }
+  return out;
 }
 
 function popularManga(page) {
@@ -95,7 +129,8 @@ function searchManga(args) {
 }
 
 function getBook(slug) {
-  var b = serverFn(FN_BOOK, { slug: slug, createView: false });
+  var h = hostOf(slug);
+  var b = serverFn(FN_BOOK, { slug: h.id, createView: false }, h.base);
   if (!b) throw new Error("Не найдено");
   return b;
 }
@@ -113,7 +148,7 @@ var FORMATS = { FOURTH_KOMA: "Ёнкома", DOUJINSHI: "Додзинси", COMP
 
 function mangaDetails(slug) {
   var b = getBook(slug);
-  var m = toManga(b);
+  var m = toManga(b, hostOf(slug).pfx);
   var genres = [];
   (b.formats || []).forEach(function (f) { if (FORMATS[f]) genres.push(FORMATS[f]); });
   ["GENRE", "TAG"].forEach(function (kind) {
@@ -137,8 +172,9 @@ function mangaDetails(slug) {
 function fmtNum(n) { return String(n).replace(/\.0$/, ""); }
 
 function chapterList(slug) {
+  var h = hostOf(slug);
   var book = getBook(slug);
-  var list = serverFn(FN_CHAPTERS, book.id);
+  var list = serverFn(FN_CHAPTERS, book.id, h.base);
   var order = {}, teams = {};
   (list.branches || []).forEach(function (b, i) {
     order[b.id] = i;
@@ -170,7 +206,7 @@ function chapterList(slug) {
     uploads.forEach(function (c) {
       var name = [c.volume !== null && c.volume !== undefined ? "Том " + fmtNum(c.volume) : "", c.title || ""].join(" ").trim();
       out.push({
-        url: c.id,
+        url: h.pfx + c.id,
         name: name || "Глава " + fmtNum(c.number),
         number: c.number,
         scanlator: team(c),
@@ -184,7 +220,8 @@ function chapterList(slug) {
 }
 
 function pageList(chapterId) {
-  var r = serverFn(FN_CHAPTER, { id: chapterId, createView: false });
+  var h = hostOf(chapterId);
+  var r = serverFn(FN_CHAPTER, { id: h.id, createView: false }, h.base);
   if (!r) throw new Error("Не найдено");
   return (r.pages || []).slice().sort(function (a, b) { return a.index - b.index; })
     .map(function (p) { return p.image; });
