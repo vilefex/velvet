@@ -4,12 +4,10 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore:
+      - ".github/workflows/**"
   pull_request:
   workflow_dispatch:
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,7 +29,6 @@ jobs:
 
   ios:
     name: iOS build (XCFramework, simulator app, unsigned IPA)
-    needs: rust
     runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
@@ -49,7 +46,31 @@ jobs:
           swift --version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -euo pipefail
+          version="2.49.1"
+          archive="$RUNNER_TEMP/xcodegen.zip"
+          url="https://github.com/yonaskolb/XcodeGen/releases/download/${version}/xcodegen.zip"
+          expected_sha256="85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+
+          curl --fail --location --retry 5 --retry-delay 2 --retry-all-errors \
+            --connect-timeout 30 --max-time 300 \
+            --output "$archive" "$url"
+          echo "$expected_sha256  $archive" | shasum -a 256 --check -
+
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          xcodegen_dir="$RUNNER_TEMP/xcodegen"
+          test -x "$xcodegen_dir/bin/xcodegen"
+          test -d "$xcodegen_dir/share/xcodegen/SettingPresets"
+
+          sudo install -d /usr/local/bin /usr/local/share/xcodegen
+          sudo install -m 755 "$xcodegen_dir/bin/xcodegen" /usr/local/bin/xcodegen
+          sudo ditto "$xcodegen_dir/share/xcodegen/SettingPresets" \
+            /usr/local/share/xcodegen/SettingPresets
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+
+          lipo -verify_arch x86_64 /usr/local/bin/xcodegen
+          xcodegen --version
 
       - name: Build Rust core + UniFFI bindings + XCFramework
         run: scripts/build-ios.sh
