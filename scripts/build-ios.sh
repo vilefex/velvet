@@ -30,7 +30,39 @@ SIM_TARGETS=("aarch64-apple-ios-sim" "x86_64-apple-ios")
 TARGETS=("$DEVICE_TARGET")
 if [[ "$DEVICE_ONLY" -eq 0 ]]; then TARGETS+=("${SIM_TARGETS[@]}"); fi
 
-rustup target add "${TARGETS[@]}"
+# Resolve both executables from the same toolchain. The runner's PATH may
+# contain non-rustup Cargo/Rust binaries, so do not rely on Cargo finding rustc.
+RUST_TOOLCHAIN="stable"
+rustup target add --toolchain "$RUST_TOOLCHAIN" "${TARGETS[@]}"
+RUSTC_BIN="$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
+CARGO_BIN="$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)"
+RUSTDOC_BIN="$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
+export RUSTC="$RUSTC_BIN"
+export RUSTDOC="$RUSTDOC_BIN"
+
+echo "==> Rust toolchain: $("$RUSTC_BIN" --version)"
+echo "==> Cargo: $("$CARGO_BIN" --version)"
+echo "==> rustc: $RUSTC_BIN"
+
+PROBE_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/velvet-rust-probe.XXXXXX")"
+trap 'rm -rf "$PROBE_DIR"' EXIT
+
+for t in "${TARGETS[@]}"; do
+  target_libdir="$("$RUSTC_BIN" --print target-libdir --target "$t")"
+  core_rlib="$(find "$target_libdir" -maxdepth 1 -name 'libcore-*.rlib' -print -quit)"
+  if [[ -z "$core_rlib" ]]; then
+    echo "error: Rust standard library for $t is missing from $target_libdir" >&2
+    rustup target list --toolchain "$RUST_TOOLCHAIN" --installed >&2
+    exit 1
+  fi
+
+  # Compile a tiny crate before invoking Cargo, proving this rustc can load
+  # the target's core library (a directory/file existence check is insufficient).
+  printf 'pub fn target_probe() {}\n' |
+    "$RUSTC_BIN" --crate-name velvet_target_probe --crate-type lib \
+      --target "$t" --emit metadata -o "$PROBE_DIR/$t.rmeta" -
+  echo "==> verified Rust std for $t ($core_rlib)"
+done
 
 sdk_path() { xcrun --sdk "$1" --show-sdk-path; }
 
@@ -52,13 +84,13 @@ for t in "${TARGETS[@]}"; do
   fi
 
   # shellcheck disable=SC2086
-  cargo build -p velvet-core --features bindgen $CARGO_PROFILE_FLAG --target "$t"
+  "$CARGO_BIN" build -p velvet-core --features bindgen $CARGO_PROFILE_FLAG --target "$t"
 done
 
 echo "==> generating Swift bindings"
 rm -rf "$BUILD" "$OUT"
 mkdir -p "$BUILD/bindings" "$BUILD/headers" "$OUT"
-cargo run -q -p uniffi-bindgen -- generate \
+"$CARGO_BIN" run -q -p uniffi-bindgen -- generate \
   --library "target/$DEVICE_TARGET/$PROFILE/$LIB" \
   --language swift \
   --out-dir "$BUILD/bindings"

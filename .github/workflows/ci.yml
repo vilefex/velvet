@@ -4,8 +4,6 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths-ignore:
-      - ".github/workflows/**"
   pull_request:
   workflow_dispatch:
 
@@ -29,7 +27,7 @@ jobs:
 
   ios:
     name: iOS build (XCFramework, simulator app, unsigned IPA)
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +67,7 @@ jobs:
             /usr/local/share/xcodegen/SettingPresets
           echo "/usr/local/bin" >> "$GITHUB_PATH"
 
-          lipo -verify_arch x86_64 /usr/local/bin/xcodegen
+          lipo /usr/local/bin/xcodegen -verify_arch x86_64
           xcodegen --version
 
       - name: Build Rust core + UniFFI bindings + XCFramework
