@@ -13,6 +13,10 @@ final class SourceViewController: CoverGridViewController, UISearchBarDelegate {
     private var mangas: [MangaInfo] = []
     private var generation = 0   // invalidates responses of superseded requests
     private let search = UISearchController(searchResultsController: nil)
+    /// Filters offered by the source (empty for sources without filters) and the saved choice.
+    private var filters: [Filter] = []
+    private var selections: [FilterSelection] = []
+    private var filterButton: UIBarButtonItem?
 
     init(source: SourceInfo) {
         self.source = source
@@ -36,7 +40,35 @@ final class SourceViewController: CoverGridViewController, UISearchBarDelegate {
             seg.addTarget(self, action: #selector(modeChanged(_:)), for: .valueChanged)
             navigationItem.titleView = seg
         }
+        selections = (try? core.savedFilters(sourceId: source.id)) ?? []
+        loadFilters()
         reset()
+    }
+
+    private func loadFilters() {
+        Task { @MainActor [self] in
+            filters = (try? await core.browseFilters(sourceId: source.id)) ?? []
+            guard !filters.isEmpty else { return }
+            let button = UIBarButtonItem(image: nil, style: .plain, target: self, action: #selector(openFilters))
+            filterButton = button
+            navigationItem.rightBarButtonItem = button
+            updateFilterButton()
+        }
+    }
+
+    private func updateFilterButton() {
+        let active = !selections.isEmpty
+        filterButton?.image = UIImage(systemName: active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+    }
+
+    @objc private func openFilters() {
+        let vc = FiltersViewController(sourceID: source.id, filters: filters, selections: selections)
+        vc.onApply = { [weak self] applied in
+            self?.selections = applied
+            self?.updateFilterButton()
+            self?.reset()
+        }
+        present(UINavigationController(rootViewController: vc), animated: true)
     }
 
     @objc private func modeChanged(_ sender: UISegmentedControl) {
@@ -75,8 +107,9 @@ final class SourceViewController: CoverGridViewController, UISearchBarDelegate {
         Task { @MainActor [self] in
             do {
                 let result: MangasPage
-                if !q.isEmpty {
-                    result = try await core.search(sourceId: id, query: q, page: requestPage)
+                if !q.isEmpty || !selections.isEmpty {
+                    // Filter choices (saved per source) go to the extension together with the query.
+                    result = try await core.searchFiltered(sourceId: id, query: q, page: requestPage, selections: selections)
                 } else if m == .latest {
                     result = try await core.latest(sourceId: id, page: requestPage)
                 } else {

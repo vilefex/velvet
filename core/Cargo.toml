@@ -12,7 +12,7 @@ crate-type = ["staticlib", "lib"]
 
 [dependencies]
 uniffi = { version = "0.28", features = ["tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "gzip", "brotli", "deflate", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 scraper = "0.20"
@@ -25,6 +25,9 @@ url = "2"
 futures-util = "0.3"
 rquickjs = { version = "0.9", default-features = false }
 wasmi = "0.40"
+base64 = "0.22"
+getrandom = "0.2"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [features]
 # Required for iOS targets: rquickjs-sys ships no pre-generated bindings for them.

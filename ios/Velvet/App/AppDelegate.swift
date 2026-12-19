@@ -6,6 +6,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         // Boot the core eagerly so the first screen does not pay for it.
         _ = AppEnvironment.shared
+        // BGTaskScheduler handlers must be registered before launch finishes.
+        BackgroundUpdater.register()
+        BackgroundUpdater.schedule()
         return true
     }
 

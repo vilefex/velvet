@@ -5,6 +5,8 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
     private var manga: StoredManga?
     private var chapters: [StoredChapter] = []
     private var chaptersByID: [Int64: StoredChapter] = [:]
+    private var downloadStates: [Int64: DownloadState] = [:]
+    private var downloadTimer: Timer?
 
     private let tableView = UITableView(frame: .zero, style: .plain)
     private var dataSource: UITableViewDiffableDataSource<Int, Int64>!
@@ -46,7 +48,7 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
             config.textProperties.color = ch.read ? .tertiaryLabel : .label
             config.secondaryTextProperties.color = ch.read ? .tertiaryLabel : .secondaryLabel
             cell.contentConfiguration = config
-            cell.accessoryView = ch.bookmark ? UIImageView(image: UIImage(systemName: "bookmark.fill")) : nil
+            cell.accessoryView = self?.accessory(for: ch)
             return cell
         }
 
@@ -70,6 +72,13 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         reload()
+        downloadTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refreshDownloadStates() }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        downloadTimer?.invalidate()
+        downloadTimer = nil
     }
 
     override func viewDidLayoutSubviews() {
@@ -91,6 +100,7 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
         title = m.info.title
         chapters = (try? core.chapters(mangaId: mangaID)) ?? []
         chaptersByID = Dictionary(uniqueKeysWithValues: chapters.map { ($0.id, $0) })
+        loadDownloadStates()
         header.configure(manga: m, chapterCount: chapters.count)
         var snap = NSDiffableDataSourceSnapshot<Int, Int64>()
         snap.appendSections([0])
@@ -102,27 +112,33 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
         view.setNeedsLayout()
     }
 
-    /// Lets the reader pick whose translation is listed (shown only when a title has several).
+    /// Bar buttons: tracking, downloads and (when a title has several) the translator picker.
     private func updateTranslatorMenu() {
-        let translators = (try? core.translators(mangaId: mangaID)) ?? []
-        guard translators.count > 1 else {
-            navigationItem.rightBarButtonItem = nil
-            return
-        }
-        let current = manga?.translator
-        let hasCurrent = current != nil && translators.contains { $0.name == current }
-        var actions: [UIAction] = [
-            UIAction(title: "Default", subtitle: "One entry per chapter", state: hasCurrent ? .off : .on) { [weak self] _ in
-                self?.chooseTranslator(nil)
-            }
+        var items: [UIBarButtonItem] = [
+            UIBarButtonItem(image: UIImage(systemName: "arrow.triangle.2.circlepath"), style: .plain, target: self, action: #selector(openTracking)),
+            UIBarButtonItem(title: "Download", image: UIImage(systemName: "arrow.down.circle"), primaryAction: nil, menu: downloadMenu()),
         ]
-        for t in translators {
-            actions.append(UIAction(title: t.name, subtitle: "\(t.chapterCount) chapters", state: (hasCurrent && t.name == current) ? .on : .off) { [weak self] _ in
-                self?.chooseTranslator(t.name)
-            })
+        let translators = (try? core.translators(mangaId: mangaID)) ?? []
+        if translators.count > 1 {
+            let current = manga?.translator
+            let hasCurrent = current != nil && translators.contains { $0.name == current }
+            var actions: [UIAction] = [
+                UIAction(title: "Default", subtitle: "One entry per chapter", state: hasCurrent ? .off : .on) { [weak self] _ in
+                    self?.chooseTranslator(nil)
+                }
+            ]
+            for t in translators {
+                actions.append(UIAction(title: t.name, subtitle: "\(t.chapterCount) chapters", state: (hasCurrent && t.name == current) ? .on : .off) { [weak self] _ in
+                    self?.chooseTranslator(t.name)
+                })
+            }
+            items.append(UIBarButtonItem(title: "Translator", image: UIImage(systemName: "person.2"), primaryAction: nil, menu: UIMenu(title: "Translator", children: actions)))
         }
-        let item = UIBarButtonItem(title: "Translator", image: UIImage(systemName: "person.2"), primaryAction: nil, menu: UIMenu(title: "Translator", children: actions))
-        navigationItem.rightBarButtonItem = item
+        navigationItem.rightBarButtonItems = items
+    }
+
+    @objc private func openTracking() {
+        navigationController?.pushViewController(MangaTrackingViewController(mangaID: mangaID), animated: true)
     }
 
     private func chooseTranslator(_ name: String?) {
@@ -353,5 +369,99 @@ final class MangaHeaderView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         _ = layout(width: bounds.width, apply: true)
+    }
+}
+
+// MARK: - Offline downloads
+
+extension MangaDetailViewController {
+    fileprivate func loadDownloadStates() {
+        let all = (try? core.downloads()) ?? []
+        downloadStates = Dictionary(all.filter { $0.mangaId == mangaID }.map { ($0.chapterId, $0.state) }, uniquingKeysWith: { $1 })
+    }
+
+    /// Keeps the chapter icons in step with the queue while downloads run.
+    fileprivate func refreshDownloadStates() {
+        let before = downloadStates
+        loadDownloadStates()
+        guard before != downloadStates else { return }
+        var snap = dataSource.snapshot()
+        snap.reconfigureItems(snap.itemIdentifiers)
+        dataSource.apply(snap, animatingDifferences: false)
+    }
+
+    fileprivate func accessory(for ch: StoredChapter) -> UIView? {
+        var icons: [UIImageView] = []
+        if let state = downloadStates[ch.id] {
+            let name: String
+            switch state {
+            case .completed: name = "arrow.down.circle.fill"
+            case .downloading: name = "arrow.down.circle.dotted"
+            case .queued: name = "clock"
+            case .paused: name = "pause.circle"
+            case .failed: name = "exclamationmark.circle"
+            }
+            let icon = UIImageView(image: UIImage(systemName: name))
+            icon.tintColor = state == .failed ? .systemRed : (state == .completed ? .systemGreen : .secondaryLabel)
+            icons.append(icon)
+        }
+        if ch.bookmark { icons.append(UIImageView(image: UIImage(systemName: "bookmark.fill"))) }
+        guard !icons.isEmpty else { return nil }
+        let stack = UIStackView(arrangedSubviews: icons)
+        stack.spacing = 8
+        stack.frame = CGRect(x: 0, y: 0, width: 22 * icons.count + 8 * (icons.count - 1), height: 22)
+        stack.distribution = .fillEqually
+        icons.forEach { $0.contentMode = .scaleAspectFit }
+        return stack
+    }
+
+    fileprivate func downloadMenu() -> UIMenu {
+        // The list is newest-first, so the oldest unread chapters are at the end.
+        let unread = { [weak self] () -> [StoredChapter] in
+            (self?.chapters ?? []).filter { !$0.read }.reversed()
+        }
+        let enqueue = { [weak self] (ids: [Int64]) in
+            guard let self, !ids.isEmpty else { return }
+            do { _ = try core.downloadChapters(chapterIds: ids) } catch { self.showError(error) }
+            self.refreshDownloadStates()
+        }
+        return UIMenu(title: "Download", children: [
+            UIAction(title: "Next 5 unread", image: UIImage(systemName: "5.circle")) { _ in enqueue(unread().prefix(5).map { $0.id }) },
+            UIAction(title: "Next 10 unread", image: UIImage(systemName: "10.circle")) { _ in enqueue(unread().prefix(10).map { $0.id }) },
+            UIAction(title: "All unread", image: UIImage(systemName: "arrow.down.circle")) { _ in enqueue(unread().map { $0.id }) },
+            UIAction(title: "All chapters", image: UIImage(systemName: "arrow.down.circle.fill")) { [weak self] _ in enqueue((self?.chapters ?? []).map { $0.id }) },
+            UIAction(title: "Delete downloads", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                guard let self else { return }
+                do { try core.downloadsDeleteManga(mangaId: self.mangaID) } catch { self.showError(error) }
+                self.refreshDownloadStates()
+            },
+        ])
+    }
+
+    func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
+        guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        let state = downloadStates[id]
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+            var actions: [UIMenuElement] = []
+            switch state {
+            case .completed?:
+                actions.append(UIAction(title: "Delete download", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                    try? core.downloadDelete(chapterId: id); self?.refreshDownloadStates()
+                })
+            case .downloading?, .queued?:
+                actions.append(UIAction(title: "Cancel download", image: UIImage(systemName: "xmark.circle")) { [weak self] _ in
+                    try? core.downloadCancel(chapterId: id); self?.refreshDownloadStates()
+                })
+            case .paused?, .failed?:
+                actions.append(UIAction(title: "Resume download", image: UIImage(systemName: "play.circle")) { [weak self] _ in
+                    try? core.downloadResume(chapterId: id); self?.refreshDownloadStates()
+                })
+            case nil:
+                actions.append(UIAction(title: "Download", image: UIImage(systemName: "arrow.down.circle")) { [weak self] _ in
+                    _ = try? core.downloadChapters(chapterIds: [id]); self?.refreshDownloadStates()
+                })
+            }
+            return UIMenu(children: actions)
+        }
     }
 }

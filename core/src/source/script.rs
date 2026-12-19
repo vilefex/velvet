@@ -13,6 +13,7 @@ use tokio::runtime::Handle;
 
 use super::Source;
 use crate::error::{Result, VelvetError};
+use crate::filters::{Filter, FilterSelection};
 use crate::models::*;
 use crate::net::{HttpClient, HttpRequest};
 use crate::settings::Settings;
@@ -114,6 +115,28 @@ impl Source for ScriptSource {
         ))
     }
 
+    async fn filters(&self) -> Result<Vec<Filter>> {
+        // An extension without `getFilters` (every extension written before filters existed) simply
+        // has no filters; so does one whose guest cannot answer the call.
+        Ok(self
+            .invoke::<Vec<Filter>>("getFilters", Value::Null)
+            .await
+            .unwrap_or_default())
+    }
+
+    async fn search_filtered(&self, query: &str, page: u32, filters: &[FilterSelection]) -> Result<MangasPage> {
+        if filters.is_empty() {
+            return self.search(query, page).await;
+        }
+        Ok(self.tag(
+            self.invoke(
+                "searchManga",
+                json!({ "query": query, "page": page, "filters": filters }),
+            )
+            .await?,
+        ))
+    }
+
     async fn details(&self, url: &str) -> Result<MangaInfo> {
         let mut m: MangaInfo = self.invoke("mangaDetails", json!(url)).await?;
         m.source_id = self.info.id.clone();
@@ -140,5 +163,84 @@ impl Source for ScriptSource {
                 },
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::filters::{FilterKind, FilterSelection};
+    use crate::source::js::JsEngine;
+
+    fn source(code: &str) -> ScriptSource {
+        let info = SourceInfo {
+            id: "t".into(),
+            name: "T".into(),
+            lang: "en".into(),
+            version: 1,
+            base_url: "https://t.test".into(),
+            kind: "js".into(),
+            supports_latest: false,
+        };
+        ScriptSource::new(
+            info,
+            Arc::new(JsEngine::new(code.into()).unwrap()),
+            Arc::new(HttpClient::new(Duration::ZERO).unwrap()),
+            Arc::new(crate::settings::Settings::default()),
+        )
+    }
+
+    const WITH_FILTERS: &str = r#"
+        function getFilters() {
+          return [
+            { id: 'genre', name: 'Genre', kind: 'tri_state', options: [{ value: 'a', name: 'A' }, { value: 'b', name: 'B' }] },
+            { id: 'order', name: 'Order', kind: 'sort', options: [{ value: 'rating', name: 'Rating' }], default_value: 'rating' }
+          ];
+        }
+        function searchManga(args) {
+          return { mangas: [{ url: '/x', title: JSON.stringify(args.filters || null) + '|' + args.query }], has_next: false };
+        }"#;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn extension_filters_reach_search() {
+        let s = source(WITH_FILTERS);
+        let filters = s.filters().await.unwrap();
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[0].kind, FilterKind::TriState);
+        assert_eq!(filters[1].default_value.as_deref(), Some("rating"));
+
+        let sel = FilterSelection {
+            id: "genre".into(),
+            values: vec!["a".into()],
+            excluded: vec!["b".into()],
+            ascending: false,
+        };
+        let page = s.search_filtered("berserk", 1, &[sel]).await.unwrap();
+        let title = &page.mangas[0].title;
+        assert!(
+            title.contains(r#""id":"genre""#) && title.contains(r#""excluded":["b"]"#) && title.ends_with("|berserk"),
+            "{title}"
+        );
+        // without selections the extension gets exactly the arguments it always got
+        let page = s.search_filtered("q", 1, &[]).await.unwrap();
+        assert_eq!(page.mangas[0].title, "null|q");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn extensions_without_filters_keep_working() {
+        let legacy = source(
+            "function searchManga(a) { return { mangas: [{ url: '/l', title: 'legacy ' + a.query }], has_next: false }; }",
+        );
+        assert!(legacy.filters().await.unwrap().is_empty());
+        let sel = FilterSelection {
+            id: "genre".into(),
+            values: vec!["a".into()],
+            ..Default::default()
+        };
+        // a legacy extension still answers a filtered search (it ignores the unknown key)
+        let page = legacy.search_filtered("x", 1, &[sel]).await.unwrap();
+        assert_eq!(page.mangas[0].title, "legacy x");
     }
 }

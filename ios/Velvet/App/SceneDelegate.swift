@@ -10,5 +10,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.rootViewController = RootTabBarController()
         window.makeKeyAndVisible()
         self.window = window
+        AppEnvironment.shared.sceneDidBecomeReady()
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        BackgroundUpdater.schedule()
+    }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        AppEnvironment.shared.sceneDidBecomeReady()
     }
 }

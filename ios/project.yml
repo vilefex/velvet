@@ -32,6 +32,9 @@ targets:
       - sdk: Security.framework
       - sdk: CoreFoundation.framework
       - sdk: libresolv.tbd
+      - sdk: BackgroundTasks.framework
+      - sdk: AuthenticationServices.framework
+      - sdk: Network.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.velvet.Velvet
@@ -62,6 +65,25 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # Background library updates (BGTaskScheduler) and the OAuth callback scheme (velvet://auth/<service>)
+        UIBackgroundModes:
+          - fetch
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - app.velvet.Velvet.refresh
+          - app.velvet.Velvet.library-update
+        CFBundleURLTypes:
+          - CFBundleURLName: app.velvet.Velvet.auth
+            CFBundleURLSchemes:
+              - velvet
+        # OAuth applications registered for Velvet; values come from build settings / CI secrets.
+        VelvetTrackerClients:
+          mangabaka: { id: "$(MANGABAKA_CLIENT_ID)" }
+          myanimelist: { id: "$(MAL_CLIENT_ID)", secret: "$(MAL_CLIENT_SECRET)" }
+          anilist: { id: "$(ANILIST_CLIENT_ID)" }
+          shikimori: { id: "$(SHIKIMORI_CLIENT_ID)", secret: "$(SHIKIMORI_CLIENT_SECRET)" }
+          bangumi: { id: "$(BANGUMI_CLIENT_ID)", secret: "$(BANGUMI_CLIENT_SECRET)" }
+          hikka: { id: "$(HIKKA_CLIENT_REFERENCE)", secret: "$(HIKKA_CLIENT_SECRET)" }
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:

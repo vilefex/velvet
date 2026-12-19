@@ -93,3 +93,18 @@ Extensions that merge a sister site tag its titles and chapters with a URL prefi
 If a site only shows 18+ pages to signed-in users, throw an error that ends with `[[verify:https://site/login]]` (see *Browser checks*) instead of a plain 404 message. Extensions may define their own keys, e.g.
 MangaLib reads `ru.mangalib.token` (an access token, needed to read SlashLib/HentaiLib chapters). From Swift:
 `core.adultEnabled()`, `core.setAdultEnabled(enabled:)`, `core.setting(key:)`, `core.setSetting(key:value:)`.
+
+## Browse filters
+
+An extension may describe filters; Velvet renders them in Browse, remembers the choice per source and
+sends it back with every search. Extensions without filters need no change.
+
+* **JS / Wasm**: implement `getFilters()` returning an array of
+  `{ id, name, kind, options: [{ value, name }], default_value, default_ascending }` where `kind` is one of
+  `header`, `text`, `checkbox`, `select`, `multi_select`, `tri_state`, `sort`.
+  `searchManga({ query, page, filters })` then receives `filters`, an array of
+  `{ id, values: [...], excluded: [...], ascending }` (only filters the user touched; the key is absent when
+  nothing is selected, exactly like before filters existed). Values are validated against `options` first.
+* **Declarative**: add `filters` (same objects plus `param` = query parameter, `exclude_param` for
+  `tri_state`) and optionally `filter_path` (used when only filters, no text, are selected) to the rules.
+

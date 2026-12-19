@@ -65,9 +65,10 @@ MangaBuff, COM-X, Remanga, MangaPoisk, ReadManga (ru). See [docs/SOURCES.md](doc
 ## Status / roadmap
 
 Implemented: library with categories, chapter sync, read progress, history,
-updates, reader (paged/webtoon), extensions (3 kinds), image cache.
-Not yet: tracking services (MAL/AniList), backups, downloads for offline reading,
-filters in browse, background library updates (BGTaskScheduler).
+updates, reader (paged/webtoon), extensions (3 kinds), image cache, **tracking services**
+(MangaBaka, MyAnimeList, AniList, Kitsu, MangaUpdates, Shikimori, Bangumi, Hikka), **backups**,
+**offline downloads**, **extension-provided Browse filters** and **background library updates**
+(BGTaskScheduler). See [docs/FEATURES.md](docs/FEATURES.md).
 
 ## License
 

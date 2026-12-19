@@ -76,7 +76,67 @@ const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     "#,
+    // v4: tracking services - accounts (credentials live in the secret store, never here)
+    // and the link between a library title and its entry on a tracker
+    r#"
+    CREATE TABLE tracker_account (
+        id INTEGER PRIMARY KEY,
+        service TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        username TEXT NOT NULL DEFAULT '',
+        needs_reauth INTEGER NOT NULL DEFAULT 0,
+        auto_sync INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (service, user_id)
+    );
+    CREATE TABLE tracker_entry (
+        id INTEGER PRIMARY KEY,
+        manga_id INTEGER NOT NULL REFERENCES manga (id) ON DELETE CASCADE,
+        account_id INTEGER NOT NULL REFERENCES tracker_account (id) ON DELETE CASCADE,
+        remote_id TEXT NOT NULL,
+        remote_entry_id TEXT,
+        title TEXT NOT NULL DEFAULT '',
+        remote_url TEXT,
+        total_chapters INTEGER NOT NULL DEFAULT 0,
+        status INTEGER NOT NULL DEFAULT 0,
+        progress REAL NOT NULL DEFAULT 0,
+        score REAL NOT NULL DEFAULT 0,
+        snap_status INTEGER,
+        snap_progress REAL,
+        snap_score REAL,
+        last_synced INTEGER NOT NULL DEFAULT 0,
+        dirty INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        UNIQUE (manga_id, account_id)
+    );
+    CREATE INDEX tracker_entry_dirty ON tracker_entry (dirty);
+    "#,
+    // v5: offline downloads and per-source browse filter selections
+    r#"
+    CREATE TABLE download (
+        chapter_id INTEGER PRIMARY KEY REFERENCES chapter (id) ON DELETE CASCADE,
+        manga_id INTEGER NOT NULL REFERENCES manga (id) ON DELETE CASCADE,
+        state INTEGER NOT NULL DEFAULT 0,
+        position INTEGER NOT NULL DEFAULT 0,
+        pages_total INTEGER NOT NULL DEFAULT 0,
+        pages_done INTEGER NOT NULL DEFAULT 0,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX download_state ON download (state, position);
+    CREATE INDEX download_manga ON download (manga_id);
+    CREATE TABLE source_filter (
+        source_id TEXT PRIMARY KEY,
+        selections TEXT NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0
+    );
+    "#,
 ];
+
+/// Number of migrations, i.e. the `PRAGMA user_version` of an up-to-date database.
+pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
 /// SQL predicate (alias `c` = chapter row) selecting the chapters that are shown
 /// for a title: the chosen translator's chapters, or - when none is chosen (or the
@@ -127,7 +187,7 @@ impl Database {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -751,5 +811,48 @@ mod tests {
         // a stored combined name keeps working
         db.set_translator(id, Some("A, B")).unwrap();
         assert_eq!(db.chapters(id).unwrap().len(), 200);
+    }
+
+    #[test]
+    fn migrations_upgrade_a_v3_database_without_losing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite");
+        {
+            // A database as shipped before tracking / downloads existed.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for (i, sql) in MIGRATIONS[..3].iter().enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1)).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO manga (id, source_id, url, title, favorite) VALUES (7, 's', '/m', 'Kept', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chapter (id, manga_id, url, name, number, read) VALUES (9, 7, '/c', 'Ch 1', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO setting (key, value) VALUES ('adult', '1')", [])
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let version: usize = db.lock().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(db.library(None).unwrap()[0].title, "Kept");
+        assert!(db.get_chapter(9).unwrap().read);
+        assert_eq!(db.settings().unwrap(), vec![("adult".to_string(), "1".to_string())]);
+        for table in ["tracker_account", "tracker_entry", "download", "source_filter"] {
+            let n: i64 = db
+                .lock()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        // idempotent: reopening does not run anything twice
+        drop(db);
+        assert!(Database::open(&path).is_ok());
     }
 }

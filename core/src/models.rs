@@ -203,6 +203,10 @@ pub struct UpdateSummary {
     pub updated_manga: u32,
     pub new_chapters: u32,
     pub failed: u32,
+    /// The update was stopped before every title was checked.
+    pub cancelled: bool,
+    /// Nothing could be checked because the network is unreachable.
+    pub offline: bool,
 }
 
 /// An entry of a remote extension repository index.

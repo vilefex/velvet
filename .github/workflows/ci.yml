@@ -24,6 +24,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: UniFFI Swift bindings generate (catches signatures the bridge cannot export)
+        run: |
+          cargo build -p velvet-core
+          cargo run -q -p uniffi-bindgen -- generate --library target/debug/libvelvet_core.a --language swift --out-dir build/bindings
+          grep -q "func trackerBeginAuth" build/bindings/velvet_core.swift
+          grep -q "func downloadChapters" build/bindings/velvet_core.swift
+          grep -q "func createBackup" build/bindings/velvet_core.swift
+          grep -q "func searchFiltered" build/bindings/velvet_core.swift
+          grep -q "func cancelLibraryUpdate" build/bindings/velvet_core.swift
 
   ios:
     name: iOS build (XCFramework, simulator app, unsigned IPA)
@@ -77,6 +86,18 @@ jobs:
         run: xcodegen generate --spec ios/project.yml --project ios
 
       - name: Build for iOS Simulator
+        env:
+          # OAuth applications of the tracking services (optional; users can also enter their own in the app)
+          MANGABAKA_CLIENT_ID: ${{ secrets.MANGABAKA_CLIENT_ID }}
+          MAL_CLIENT_ID: ${{ secrets.MAL_CLIENT_ID }}
+          MAL_CLIENT_SECRET: ${{ secrets.MAL_CLIENT_SECRET }}
+          ANILIST_CLIENT_ID: ${{ secrets.ANILIST_CLIENT_ID }}
+          SHIKIMORI_CLIENT_ID: ${{ secrets.SHIKIMORI_CLIENT_ID }}
+          SHIKIMORI_CLIENT_SECRET: ${{ secrets.SHIKIMORI_CLIENT_SECRET }}
+          BANGUMI_CLIENT_ID: ${{ secrets.BANGUMI_CLIENT_ID }}
+          BANGUMI_CLIENT_SECRET: ${{ secrets.BANGUMI_CLIENT_SECRET }}
+          HIKKA_CLIENT_REFERENCE: ${{ secrets.HIKKA_CLIENT_REFERENCE }}
+          HIKKA_CLIENT_SECRET: ${{ secrets.HIKKA_CLIENT_SECRET }}
         run: |
           set -o pipefail
           xcodebuild build \

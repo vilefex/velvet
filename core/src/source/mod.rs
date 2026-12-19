@@ -14,6 +14,7 @@ pub mod wasm;
 use async_trait::async_trait;
 
 use crate::error::Result;
+use crate::filters::{Filter, FilterSelection};
 use crate::models::*;
 
 #[async_trait]
@@ -25,6 +26,16 @@ pub trait Source: Send + Sync {
     async fn details(&self, url: &str) -> Result<MangaInfo>;
     async fn chapters(&self, url: &str) -> Result<Vec<ChapterInfo>>;
     async fn pages(&self, chapter_url: &str) -> Result<Vec<PageInfo>>;
+
+    /// Filters the source offers in Browse. Sources written before filters existed have none.
+    async fn filters(&self) -> Result<Vec<Filter>> {
+        Ok(Vec::new())
+    }
+
+    /// Search with filter selections. Without filter support the selections are ignored.
+    async fn search_filtered(&self, query: &str, page: u32, _filters: &[FilterSelection]) -> Result<MangasPage> {
+        self.search(query, page).await
+    }
 }
 
 /// Best-effort chapter number from a title such as "Vol.2 Chapter 12.5: Foo".

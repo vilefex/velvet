@@ -47,7 +47,8 @@ extension Error {
     private var rawUserMessage: String {
         if let e = self as? VelvetError {
             switch e {
-            case .Network(let m), .Parse(let m), .Database(let m), .Extension(let m), .NotFound(let m), .Io(let m):
+            case .Network(let m), .Parse(let m), .Database(let m), .Extension(let m), .NotFound(let m), .Io(let m),
+                 .Auth(let m), .Busy(let m), .Backup(let m):
                 return m
             }
         }

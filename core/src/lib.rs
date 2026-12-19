@@ -4,30 +4,48 @@
 //! cache, SQLite storage and the extension engine (declarative / QuickJS /
 //! Wasm). The public surface is exported to Swift with UniFFI proc-macros.
 
+pub mod backup;
 pub mod cache;
 pub mod db;
+pub mod downloads;
 pub mod error;
+pub mod filters;
 pub mod html;
 pub mod models;
 pub mod net;
+pub mod secrets;
 pub mod settings;
 pub mod source;
+pub mod tracking;
 
+#[cfg(test)]
+pub mod testutil;
+
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
 pub use error::{Result, VelvetError};
 pub use models::*;
 
+use backup::{BackupFile, BackupInfo, RestoreMode, RestoreSummary};
 use cache::ImageCache;
 use db::Database;
+use downloads::{DownloadItem, DownloadManager, DownloadStorage};
+use filters::{Filter, FilterSelection};
 use net::HttpClient;
+use secrets::{SecretStore, Vault};
 use settings::{Settings, ADULT_KEY};
 use source::extensions::ExtensionManager;
+use tracking::{
+    AuthRequest, AutoLinkSummary, SyncReport, TrackEntry, TrackSearchResult, TrackUpdate, TrackerAccount, TrackerInfo,
+    TrackingManager,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -51,6 +69,44 @@ pub struct VelvetCore {
     settings: Arc<Settings>,
     images: Arc<ImageCache>,
     prefetch: Arc<Semaphore>,
+    data_dir: PathBuf,
+    /// Background work that must not depend on the caller's async context (downloads, tracker sync).
+    runtime: Option<tokio::runtime::Runtime>,
+    downloads: Arc<DownloadManager>,
+    tracking: Arc<TrackingManager>,
+    vault: Arc<Vault>,
+    filter_cache: Mutex<HashMap<String, Vec<Filter>>>,
+    update_running: Arc<AtomicBool>,
+    update_cancel: watch::Sender<bool>,
+}
+
+/// Clears the "library update running" flag however the update ends.
+struct RunningGuard(Arc<AtomicBool>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for VelvetCore {
+    fn drop(&mut self) {
+        // Dropping a runtime inside an async context would panic.
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+async fn cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 #[uniffi::export]
@@ -75,6 +131,26 @@ impl VelvetCore {
             IMAGE_CACHE_BYTES,
             http.clone(),
         )?);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("velvet-bg")
+            .enable_all()
+            .build()
+            .map_err(|e| VelvetError::Io(e.to_string()))?;
+        let downloads = DownloadManager::new(
+            db.clone(),
+            extensions.clone(),
+            http.clone(),
+            data_dir.join("downloads"),
+            runtime.handle().clone(),
+        )?;
+        let vault = Arc::new(Vault::default());
+        let tracking = Arc::new(TrackingManager::new(
+            db.clone(),
+            vault.clone(),
+            settings.clone(),
+            http.clone(),
+        ));
         Ok(Arc::new(Self {
             db,
             http,
@@ -82,7 +158,21 @@ impl VelvetCore {
             settings,
             images,
             prefetch: Arc::new(Semaphore::new(PREFETCH_CONCURRENCY)),
+            data_dir,
+            runtime: Some(runtime),
+            downloads,
+            tracking,
+            vault,
+            filter_cache: Mutex::new(HashMap::new()),
+            update_running: Arc::new(AtomicBool::new(false)),
+            update_cancel: watch::channel(false).0,
         }))
+    }
+
+    /// Hands the secure credential store (iOS Keychain) to the core. Call it right after creating
+    /// the core; tracker sign-in is refused until a store is attached.
+    pub fn set_secret_store(&self, store: Arc<dyn SecretStore>) {
+        self.vault.attach(store);
     }
 
     // -------------------------------------------------------------- settings
@@ -172,11 +262,19 @@ impl VelvetCore {
     }
 
     pub fn set_chapter_progress(&self, chapter_id: i64, last_page: u32, read: bool) -> Result<()> {
-        self.db.set_progress(chapter_id, last_page, read, now_ms())
+        self.db.set_progress(chapter_id, last_page, read, now_ms())?;
+        if read {
+            self.track_read(vec![self.db.get_chapter(chapter_id)?.manga_id]);
+        }
+        Ok(())
     }
 
     pub fn mark_chapters_read(&self, chapter_ids: Vec<i64>, read: bool) -> Result<()> {
-        self.db.mark_read(&chapter_ids, read)
+        self.db.mark_read(&chapter_ids, read)?;
+        if read {
+            self.track_read(self.db.manga_of_chapters(&chapter_ids)?);
+        }
+        Ok(())
     }
 
     pub fn set_chapter_bookmark(&self, chapter_id: i64, bookmark: bool) -> Result<()> {
@@ -228,6 +326,184 @@ impl VelvetCore {
     pub fn clear_image_cache(&self) -> Result<()> {
         self.images.clear()
     }
+
+    // --------------------------------------------------------------- browse filters
+
+    /// The filter selection saved for a source (empty = none).
+    pub fn saved_filters(&self, source_id: String) -> Result<Vec<FilterSelection>> {
+        self.db.saved_filters(&source_id)
+    }
+
+    /// Remembers the selection of a source. Each source has its own.
+    pub fn save_filters(&self, source_id: String, selections: Vec<FilterSelection>) -> Result<()> {
+        self.db.save_filters(&source_id, &selections, now_ms())
+    }
+
+    pub fn reset_filters(&self, source_id: String) -> Result<()> {
+        self.db.save_filters(&source_id, &[], now_ms())
+    }
+
+    // ------------------------------------------------------------------- tracking
+
+    pub fn tracker_services(&self) -> Result<Vec<TrackerInfo>> {
+        self.tracking.services()
+    }
+
+    /// Stores the OAuth application credentials of a service (in the secret store).
+    pub fn tracker_set_client(&self, service: String, client_id: String, client_secret: String) -> Result<()> {
+        self.tracking.set_client(&service, &client_id, &client_secret)
+    }
+
+    pub fn tracker_begin_auth(&self, service: String) -> Result<AuthRequest> {
+        self.tracking.begin_auth(&service)
+    }
+
+    pub fn tracker_accounts(&self, service: Option<String>) -> Result<Vec<TrackerAccount>> {
+        self.tracking.accounts(service.as_deref())
+    }
+
+    pub fn tracker_remove_account(&self, account_id: i64) -> Result<()> {
+        self.tracking.remove_account(account_id)
+    }
+
+    pub fn tracker_set_auto_sync(&self, account_id: i64, enabled: bool) -> Result<()> {
+        self.tracking.set_auto_sync(account_id, enabled)
+    }
+
+    pub fn track_entries(&self, manga_id: i64) -> Result<Vec<TrackEntry>> {
+        self.tracking.entries(manga_id)
+    }
+
+    pub fn track_unbind(&self, entry_id: i64) -> Result<()> {
+        self.tracking.unbind(entry_id)
+    }
+
+    // ------------------------------------------------------------------ downloads
+
+    /// Queues chapters for offline reading; returns how many were added.
+    pub fn download_chapters(&self, chapter_ids: Vec<i64>) -> Result<u32> {
+        self.downloads.enqueue(&chapter_ids, now_ms())
+    }
+
+    pub fn downloads(&self) -> Result<Vec<DownloadItem>> {
+        self.downloads.list()
+    }
+
+    /// Continues the queue (call at launch and when the network returns).
+    pub fn downloads_resume(&self) {
+        self.downloads.resume_queue();
+    }
+
+    pub fn download_pause(&self, chapter_id: i64) -> Result<()> {
+        self.downloads.pause(chapter_id)
+    }
+
+    pub fn downloads_pause_all(&self) -> Result<()> {
+        self.downloads.pause_all()
+    }
+
+    pub fn download_resume(&self, chapter_id: i64) -> Result<()> {
+        self.downloads.resume(chapter_id)
+    }
+
+    pub fn downloads_resume_all(&self) -> Result<()> {
+        self.downloads.resume_all()
+    }
+
+    pub fn downloads_retry_failed(&self) -> Result<u32> {
+        self.downloads.retry_failed()
+    }
+
+    pub fn download_cancel(&self, chapter_id: i64) -> Result<()> {
+        self.downloads.cancel(chapter_id)
+    }
+
+    pub fn download_delete(&self, chapter_id: i64) -> Result<()> {
+        self.downloads.delete_chapter(chapter_id)
+    }
+
+    pub fn downloads_delete_manga(&self, manga_id: i64) -> Result<()> {
+        self.downloads.delete_manga(manga_id)
+    }
+
+    pub fn downloads_delete_all(&self) -> Result<()> {
+        self.downloads.delete_all()
+    }
+
+    /// Removes the offline copy of every chapter that was read; returns how many.
+    pub fn downloads_delete_read(&self) -> Result<u32> {
+        self.downloads.delete_read()
+    }
+
+    pub fn download_storage(&self) -> Result<DownloadStorage> {
+        self.downloads.storage()
+    }
+
+    pub fn is_chapter_downloaded(&self, chapter_id: i64) -> bool {
+        self.downloads.is_downloaded(chapter_id)
+    }
+
+    /// Directory of the offline files (the app excludes it from iCloud backups).
+    pub fn downloads_dir(&self) -> String {
+        self.downloads.dir().to_string_lossy().into_owned()
+    }
+
+    // -------------------------------------------------------------------- backups
+
+    /// Saved backups in the app's backup folder, newest first.
+    pub fn backups(&self) -> Vec<BackupFile> {
+        backup::list(&self.data_dir.join("backups"))
+    }
+
+    pub fn delete_backup(&self, path: String) -> Result<()> {
+        let path = PathBuf::from(path);
+        if path.parent() != Some(self.data_dir.join("backups").as_path()) {
+            return Err(VelvetError::Backup("not a backup of this app".into()));
+        }
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // ----------------------------------------------------------- library updates
+
+    /// Stops a running [`update_library`](VelvetCore::update_library) (background task expired,
+    /// user cancelled). The titles refreshed so far keep their new chapters.
+    pub fn cancel_library_update(&self) {
+        self.update_cancel.send_replace(true);
+    }
+
+    pub fn is_library_update_running(&self) -> bool {
+        self.update_running.load(Ordering::SeqCst)
+    }
+
+    /// Epoch millis of the last finished library update (`0` = never).
+    pub fn last_library_update(&self) -> i64 {
+        self.settings
+            .get(LAST_UPDATE_KEY)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+const LAST_UPDATE_KEY: &str = "library.last_update";
+
+impl VelvetCore {
+    fn spawn_bg<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Some(rt) = &self.runtime {
+            rt.spawn(fut);
+        }
+    }
+
+    /// Tells the trackers that chapters of these titles were read (runs in the background).
+    fn track_read(&self, manga_ids: Vec<i64>) {
+        for manga_id in manga_ids {
+            let tracking = self.tracking.clone();
+            self.spawn_bg(async move { tracking.on_chapters_read(manga_id).await });
+        }
+    }
 }
 
 /// Network-bound API: exported as `async throws` functions in Swift.
@@ -251,8 +527,16 @@ impl VelvetCore {
         refresh_manga(self.db.clone(), self.extensions.clone(), manga_id).await
     }
 
-    /// Refreshes every favourite (4 at a time).
+    /// Refreshes every favourite (4 at a time). Only one update runs at a time: a second call
+    /// fails with `Busy`. [`cancel_library_update`](VelvetCore::cancel_library_update) stops it early.
     pub async fn update_library(&self) -> Result<UpdateSummary> {
+        if self.update_running.swap(true, Ordering::SeqCst) {
+            return Err(VelvetError::Busy("a library update is already running".into()));
+        }
+        let _guard = RunningGuard(self.update_running.clone());
+        self.update_cancel.send_replace(false);
+        let mut cancel = self.update_cancel.subscribe();
+
         let ids = self.db.favorite_ids()?;
         let gate = Arc::new(Semaphore::new(UPDATE_CONCURRENCY));
         let mut tasks = JoinSet::new();
@@ -264,20 +548,174 @@ impl VelvetCore {
             });
         }
         let mut summary = UpdateSummary::default();
-        while let Some(res) = tasks.join_next().await {
-            match res {
-                Ok(Ok(new)) => {
-                    summary.updated_manga += 1;
-                    summary.new_chapters += new;
+        let mut network_failures = 0;
+        loop {
+            tokio::select! {
+                _ = cancelled(&mut cancel) => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    summary.cancelled = true;
+                    break;
                 }
-                _ => summary.failed += 1,
+                res = tasks.join_next() => match res {
+                    None => break,
+                    Some(Ok(Ok(new))) => {
+                        summary.updated_manga += 1;
+                        summary.new_chapters += new;
+                    }
+                    Some(Ok(Err(e))) => {
+                        summary.failed += 1;
+                        // JS / Wasm extensions report a failed request as an extension error
+                        if matches!(&e, VelvetError::Network(_)) || matches!(&e, VelvetError::Extension(m) if m.contains("network error")) {
+                            network_failures += 1;
+                        }
+                    }
+                    Some(Err(_)) => summary.failed += 1,
+                }
             }
+        }
+        summary.offline = !summary.cancelled
+            && summary.updated_manga == 0
+            && network_failures > 0
+            && network_failures == summary.failed;
+        if !summary.cancelled && !summary.offline {
+            let _ = self.db.set_setting(LAST_UPDATE_KEY, Some(&now_ms().to_string()));
+            self.settings.set(LAST_UPDATE_KEY, Some(&now_ms().to_string()));
+        }
+        // chapters that vanished upstream take their offline files with them
+        self.downloads.gc();
+        // updates that could not be sent earlier (offline) go out now
+        if !summary.offline {
+            self.tracking.sync_pending().await;
+        }
+        Ok(summary)
+    }
+
+    // ---------------------------------------------------------------- filters
+
+    /// Filters offered by a source (empty for sources without filters). Cached per source version.
+    pub async fn browse_filters(&self, source_id: String) -> Result<Vec<Filter>> {
+        let source = self.extensions.get(&source_id)?;
+        let key = format!("{source_id}@{}", source.info().version);
+        if let Some(f) = self.filter_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return Ok(f.clone());
+        }
+        let filters = source.filters().await?;
+        self.filter_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, filters.clone());
+        Ok(filters)
+    }
+
+    /// Search with filters. The selection is checked against the source's current filters first;
+    /// passing `None` uses the selection saved for the source.
+    pub async fn search_filtered(
+        &self,
+        source_id: String,
+        query: String,
+        page: u32,
+        selections: Option<Vec<FilterSelection>>,
+    ) -> Result<MangasPage> {
+        let selections = match selections {
+            Some(s) => s,
+            None => self.db.saved_filters(&source_id)?,
+        };
+        let filters = self.browse_filters(source_id.clone()).await?;
+        let clean = filters::sanitize(&filters, &selections);
+        self.extensions
+            .get(&source_id)?
+            .search_filtered(&query, page, &clean)
+            .await
+    }
+
+    // ------------------------------------------------------------------ tracking
+
+    /// Finishes a browser sign-in with the URL the in-app browser was redirected to.
+    pub async fn tracker_complete_auth(&self, service: String, callback_url: String) -> Result<TrackerAccount> {
+        self.tracking.complete_auth(&service, &callback_url).await
+    }
+
+    pub async fn tracker_login_password(
+        &self,
+        service: String,
+        username: String,
+        password: String,
+    ) -> Result<TrackerAccount> {
+        self.tracking.login_password(&service, &username, &password).await
+    }
+
+    pub async fn track_search(&self, account_id: i64, query: String) -> Result<Vec<TrackSearchResult>> {
+        self.tracking.search(account_id, &query).await
+    }
+
+    /// Links a title to a tracker entry and imports / merges the progress.
+    pub async fn track_bind(&self, manga_id: i64, account_id: i64, found: TrackSearchResult) -> Result<SyncReport> {
+        self.tracking.bind(manga_id, account_id, found).await
+    }
+
+    pub async fn track_update(&self, entry_id: i64, update: TrackUpdate) -> Result<SyncReport> {
+        self.tracking.update_entry(entry_id, update).await
+    }
+
+    /// Manual two-way synchronisation of one entry.
+    pub async fn track_sync(&self, entry_id: i64) -> Result<SyncReport> {
+        self.tracking.sync_entry(entry_id, true).await
+    }
+
+    /// Delivers updates that could not be sent earlier; returns how many succeeded.
+    pub async fn track_sync_pending(&self) -> u32 {
+        self.tracking.sync_pending().await
+    }
+
+    pub async fn track_auto_link(&self, account_id: i64) -> Result<AutoLinkSummary> {
+        self.tracking.auto_link_library(account_id).await
+    }
+
+    // -------------------------------------------------------------------- backups
+
+    /// Writes a backup into the app's backup folder and returns its path.
+    pub async fn create_backup(&self, include_downloads: bool) -> Result<String> {
+        let (db, dl, dir) = (self.db.clone(), self.downloads.clone(), self.data_dir.join("backups"));
+        let installed: Vec<(String, u32)> = self.extensions.list().into_iter().map(|s| (s.id, s.version)).collect();
+        let now = now_ms();
+        tokio::task::spawn_blocking(move || {
+            let path = dir.join(format!("velvet-{now}.{}", backup::EXTENSION));
+            backup::create(&db, include_downloads.then_some(&*dl), &installed, &path, now)?;
+            Ok(path.to_string_lossy().into_owned())
+        })
+        .await
+        .map_err(|e| VelvetError::Io(e.to_string()))?
+    }
+
+    /// Verifies a backup file (format, version, checksums) and describes it.
+    pub async fn inspect_backup(&self, path: String) -> Result<BackupInfo> {
+        tokio::task::spawn_blocking(move || backup::inspect(std::path::Path::new(&path)))
+            .await
+            .map_err(|e| VelvetError::Io(e.to_string()))?
+    }
+
+    pub async fn restore_backup(&self, path: String, mode: RestoreMode) -> Result<RestoreSummary> {
+        let (db, dl, data_dir) = (self.db.clone(), self.downloads.clone(), self.data_dir.clone());
+        let installed: Vec<(String, u32)> = self.extensions.list().into_iter().map(|s| (s.id, s.version)).collect();
+        let now = now_ms();
+        let (summary, settings) = tokio::task::spawn_blocking(move || {
+            backup::restore(&db, &dl, &data_dir, std::path::Path::new(&path), mode, &installed, now)
+        })
+        .await
+        .map_err(|e| VelvetError::Io(e.to_string()))??;
+        for (k, v) in settings {
+            self.settings.set(&k, Some(&v));
         }
         Ok(summary)
     }
 
     /// Resolves the page list of a stored chapter.
     pub async fn chapter_pages(&self, chapter_id: i64) -> Result<PageList> {
+        // A chapter that is completely on disk opens without any network access.
+        if let Some(pages) = self.downloads.offline_pages(chapter_id) {
+            return Ok(PageList { pages, referer: None });
+        }
         let chapter = self.db.get_chapter(chapter_id)?;
         let manga = self.db.get_manga(chapter.manga_id)?;
         let source = self.extensions.get(&manga.info.source_id)?;
@@ -290,13 +728,16 @@ impl VelvetCore {
 
     /// Downloads (or reuses) an image and returns its path on disk.
     pub async fn fetch_image(&self, url: String, referer: Option<String>) -> Result<String> {
+        if url.starts_with(downloads::FILE_SCHEME) {
+            return self.downloads.resolve_local(&url);
+        }
         self.images.fetch(&url, referer.as_deref()).await
     }
 
     /// Warms the cache in the background; failures are ignored.
     pub async fn prefetch_images(&self, urls: Vec<String>, referer: Option<String>) {
         let mut tasks = JoinSet::new();
-        for url in urls {
+        for url in urls.into_iter().filter(|u| !u.starts_with(downloads::FILE_SCHEME)) {
             let (images, gate, referer) = (self.images.clone(), self.prefetch.clone(), referer.clone());
             tasks.spawn(async move {
                 let _permit = gate.acquire_owned().await;
@@ -353,6 +794,7 @@ async fn refresh_manga(db: Arc<Database>, ext: Arc<ExtensionManager>, manga_id: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn core_boots_and_persists() {
@@ -373,5 +815,210 @@ mod tests {
             .unwrap();
         core.set_favorite(id, true).unwrap();
         assert_eq!(core.library(None).unwrap().len(), 1);
+    }
+
+    use crate::testutil::{serve, MockResponse};
+
+    fn new_core(dir: &std::path::Path) -> Arc<VelvetCore> {
+        VelvetCore::new(
+            dir.join("data").to_string_lossy().into(),
+            dir.join("cache").to_string_lossy().into(),
+        )
+        .unwrap()
+    }
+
+    fn install_js(core: &VelvetCore, id: &str, code: &str) {
+        let manifest =
+            serde_json::json!({"id": id, "name": id, "lang": "en", "base_url": "https://x.test", "kind": "js"});
+        core.install_extension(manifest.to_string(), code.as_bytes().to_vec())
+            .unwrap();
+    }
+
+    fn favorite(core: &VelvetCore, source: &str, n: u32) -> Vec<i64> {
+        (0..n)
+            .map(|i| {
+                let id = core
+                    .save_manga(MangaInfo {
+                        source_id: source.into(),
+                        url: format!("/m/{i}"),
+                        title: format!("T{i}"),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                core.set_favorite(id, true).unwrap();
+                id
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn library_update_is_exclusive_cancellable_and_detects_offline() {
+        let release = Arc::new(AtomicBool::new(false));
+        let r = release.clone();
+        let server = serve(move |req| {
+            if req.path == "/slow" {
+                while !r.load(Ordering::SeqCst) {
+                    tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(10)));
+                }
+            }
+            MockResponse::status(200, "{}")
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let core = new_core(dir.path());
+        install_js(
+            &core,
+            "slow",
+            &format!(
+                "function mangaDetails(u) {{ velvet.fetch('{0}/slow'); return {{ url: u, title: 'T' }}; }}
+                 function chapterList(u) {{ velvet.fetch('{0}/slow'); return [{{ url: u + '/1', name: 'Chapter 1', number: 1 }}]; }}",
+                server.base
+            ),
+        );
+        favorite(&core, "slow", 3);
+
+        let running = core.clone();
+        let first = tokio::spawn(async move { running.update_library().await });
+        for _ in 0..200 {
+            if core.is_library_update_running() && server.count("/slow") >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(core.is_library_update_running());
+        // no duplicate updates
+        assert!(matches!(core.update_library().await, Err(VelvetError::Busy(_))));
+        core.cancel_library_update();
+        let summary = first.await.unwrap().unwrap();
+        assert!(summary.cancelled && !summary.offline);
+        assert!(!core.is_library_update_running());
+        assert_eq!(
+            core.last_library_update(),
+            0,
+            "a cancelled run is not a completed update"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        let summary = core.update_library().await.unwrap();
+        assert_eq!(
+            (
+                summary.updated_manga,
+                summary.new_chapters,
+                summary.failed,
+                summary.cancelled
+            ),
+            (3, 3, 0, false)
+        );
+        assert!(core.last_library_update() > 0);
+
+        // no network: reported as offline, not as three broken titles
+        install_js(
+            &core,
+            "dead",
+            "function mangaDetails(u) { velvet.fetch('http://127.0.0.1:9/x'); }
+                                    function chapterList(u) { velvet.fetch('http://127.0.0.1:9/x'); return []; }",
+        );
+        let dead = favorite(&core, "dead", 2);
+        core.set_favorite(dead[0], true).unwrap();
+        for id in core
+            .library(None)
+            .unwrap()
+            .iter()
+            .filter(|m| m.source_id == "slow")
+            .map(|m| m.id)
+        {
+            core.set_favorite(id, false).unwrap();
+        }
+        let summary = core.update_library().await.unwrap();
+        assert!(summary.offline && summary.failed == 2, "{summary:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn downloaded_chapters_open_in_the_reader_without_network() {
+        let server = serve(|req| MockResponse::status(200, &format!("PAGE{}", req.path))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let core = new_core(dir.path());
+        install_js(
+            &core,
+            "off",
+            &format!("function pageList(u) {{ return ['{0}/p/1', '{0}/p/2']; }}", server.base),
+        );
+        let manga = core
+            .save_manga(MangaInfo {
+                source_id: "off".into(),
+                url: "/m".into(),
+                title: "M".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ch = vec![ChapterInfo {
+            url: "/c/1".into(),
+            name: "Ch 1".into(),
+            number: 1.0,
+            scanlator: None,
+            date_upload: 0,
+            alt: false,
+        }];
+        core.db.sync_chapters(manga, &ch, 1).unwrap();
+        let chapter = core.chapters(manga).unwrap()[0].id;
+
+        assert_eq!(core.download_chapters(vec![chapter]).unwrap(), 1);
+        for _ in 0..200 {
+            if core.is_chapter_downloaded(chapter) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(core.is_chapter_downloaded(chapter));
+        // the image cache can be wiped - offline files are elsewhere
+        core.clear_image_cache().unwrap();
+        assert!(core.is_chapter_downloaded(chapter));
+        // uninstalling the source and losing the network does not matter either
+        let before = server.seen().len();
+        core.remove_extension("off".into()).unwrap();
+        let list = core.chapter_pages(chapter).await.unwrap();
+        assert_eq!(list.pages.len(), 2);
+        let path = core
+            .fetch_image(list.pages[1].image_url.clone(), list.referer)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "PAGE/p/2");
+        assert_eq!(server.seen().len(), before);
+        assert!(core.fetch_image("file:///etc/hosts".into(), None).await.is_err());
+        assert!(core.download_storage().unwrap().total_bytes > 0);
+        core.downloads_delete_all().unwrap();
+        assert!(!core.is_chapter_downloaded(chapter));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn filters_are_cached_validated_and_saved_per_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = new_core(dir.path());
+        let code = "function getFilters() { return [{ id: 'genre', name: 'Genre', kind: 'multi_select', options: [{ value: 'a', name: 'A' }] }]; }
+                    function searchManga(a) { return { mangas: [{ url: '/x', title: JSON.stringify(a.filters || []) }], has_next: false }; }";
+        install_js(&core, "f1", code);
+        install_js(&core, "f2", code);
+        assert_eq!(core.browse_filters("f1".into()).await.unwrap().len(), 1);
+        let pick = |v: &[&str]| {
+            vec![FilterSelection {
+                id: "genre".into(),
+                values: v.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            }]
+        };
+        core.save_filters("f1".into(), pick(&["a", "bogus"])).unwrap();
+        // saved selections are per source
+        assert!(core.saved_filters("f2".into()).unwrap().is_empty());
+        // None = use the saved selection; unknown option values never reach the extension
+        let page = core.search_filtered("f1".into(), "".into(), 1, None).await.unwrap();
+        assert!(
+            page.mangas[0].title.contains(r#""values":["a"]"#) && !page.mangas[0].title.contains("bogus"),
+            "{}",
+            page.mangas[0].title
+        );
+        let page = core.search_filtered("f2".into(), "".into(), 1, None).await.unwrap();
+        assert_eq!(page.mangas[0].title, "[]");
+        core.reset_filters("f1".into()).unwrap();
+        assert!(core.saved_filters("f1".into()).unwrap().is_empty());
     }
 }

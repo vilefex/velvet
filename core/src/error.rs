@@ -16,6 +16,15 @@ pub enum VelvetError {
     NotFound(String),
     #[error("io error: {0}")]
     Io(String),
+    /// Missing, rejected or expired credentials (tracking services).
+    #[error("authorization error: {0}")]
+    Auth(String),
+    /// The operation is already running.
+    #[error("busy: {0}")]
+    Busy(String),
+    /// Invalid, corrupt or unsupported backup.
+    #[error("backup error: {0}")]
+    Backup(String),
 }
 
 pub type Result<T, E = VelvetError> = std::result::Result<T, E>;

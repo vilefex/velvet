@@ -1,0 +1,855 @@
+//! Tracking services (MangaBaka, MyAnimeList, AniList, Kitsu, MangaUpdates, Shikimori, Bangumi, Hikka).
+//!
+//! * [`Tracker`] is the per-service API client (search, read an entry, write an entry, sign in).
+//! * [`TrackingManager`] owns accounts (several per service), keeps credentials in the
+//!   [`Vault`](crate::secrets::Vault), refreshes tokens and merges local and remote progress.
+//!
+//! Credentials never touch SQLite: a session is a JSON blob in the secret store (iOS Keychain).
+
+pub mod services;
+mod store;
+pub mod util;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::db::Database;
+use crate::error::{Result, VelvetError};
+use crate::net::HttpClient;
+use crate::secrets::Vault;
+use crate::settings::Settings;
+use util::{now_s, random_token};
+
+/// URL scheme the app registers; OAuth redirects go to `velvet://auth/<service>`.
+pub const CALLBACK_SCHEME: &str = "velvet";
+/// Setting: `local` keeps local status / score on conflicts, anything else (default) the tracker's.
+pub const CONFLICT_POLICY_KEY: &str = "tracking.conflict_policy";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, Serialize, Deserialize)]
+pub enum TrackStatus {
+    Reading,
+    Completed,
+    OnHold,
+    Dropped,
+    PlanToRead,
+    Rereading,
+}
+
+impl TrackStatus {
+    pub fn to_i64(self) -> i64 {
+        match self {
+            TrackStatus::Reading => 0,
+            TrackStatus::Completed => 1,
+            TrackStatus::OnHold => 2,
+            TrackStatus::Dropped => 3,
+            TrackStatus::PlanToRead => 4,
+            TrackStatus::Rereading => 5,
+        }
+    }
+    pub fn from_i64(v: i64) -> Self {
+        match v {
+            1 => TrackStatus::Completed,
+            2 => TrackStatus::OnHold,
+            3 => TrackStatus::Dropped,
+            4 => TrackStatus::PlanToRead,
+            5 => TrackStatus::Rereading,
+            _ => TrackStatus::Reading,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TrackerAuthKind {
+    /// Browser sign-in returning an authorization `code` (PKCE where the service supports it).
+    OAuthCode,
+    /// Browser sign-in returning the token in the URL fragment.
+    OAuthImplicit,
+    /// Username + password exchanged for a token by the app.
+    Password,
+    /// Browser sign-in returning a one-time `reference` (Hikka).
+    Reference,
+}
+
+/// OAuth application credentials of the app on a service.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientConfig {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoginInput {
+    pub code: Option<String>,
+    pub token: Option<String>,
+    pub expires_in: Option<i64>,
+    pub reference: Option<String>,
+    pub verifier: String,
+    pub redirect_uri: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+/// What is kept in the secret store for an account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Session {
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// Unix seconds, `0` = does not expire.
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub username: String,
+}
+
+/// A user's list entry on a tracker.
+#[derive(Debug, Clone)]
+pub struct RemoteEntry {
+    pub entry_id: Option<String>,
+    pub status: TrackStatus,
+    pub progress: f64,
+    /// 0 (unset) … 10.
+    pub score: f64,
+    pub total_chapters: u32,
+    pub title: String,
+    pub url: Option<String>,
+    /// Service specific data that must survive an update (Hikka keeps notes and dates there).
+    pub raw: Option<serde_json::Value>,
+}
+
+/// Desired state to write.
+#[derive(Debug, Clone)]
+pub struct EntryUpdate {
+    pub status: TrackStatus,
+    pub progress: f64,
+    pub score: f64,
+}
+
+#[async_trait]
+pub trait Tracker: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn name(&self) -> &'static str;
+    fn auth_kind(&self) -> TrackerAuthKind;
+    fn needs_client_id(&self) -> bool {
+        true
+    }
+    fn needs_client_secret(&self) -> bool {
+        false
+    }
+    /// Pre-registered public client (documented by the service), used when the user configured none.
+    fn default_client(&self) -> Option<ClientConfig> {
+        None
+    }
+    fn authorize_url(&self, _cfg: &ClientConfig, _redirect: &str, _state: &str, _verifier: &str) -> Result<String> {
+        Err(VelvetError::Auth(format!(
+            "{} does not use browser sign-in",
+            self.name()
+        )))
+    }
+    async fn login(&self, cfg: &ClientConfig, input: &LoginInput) -> Result<Session>;
+    async fn refresh(&self, _cfg: &ClientConfig, _session: &Session) -> Result<Session> {
+        Err(VelvetError::Auth(format!(
+            "{} session expired, sign in again",
+            self.name()
+        )))
+    }
+    async fn search(&self, session: &Session, query: &str) -> Result<Vec<TrackSearchResult>>;
+    /// The user's entry for a title, `None` when it is not on the list.
+    async fn fetch(&self, session: &Session, remote_id: &str) -> Result<Option<RemoteEntry>>;
+    async fn push(
+        &self,
+        session: &Session,
+        remote_id: &str,
+        existing: Option<&RemoteEntry>,
+        update: &EntryUpdate,
+    ) -> Result<RemoteEntry>;
+}
+
+// ----------------------------------------------------------------------- FFI records
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TrackerAccount {
+    pub id: i64,
+    pub service: String,
+    pub user_id: String,
+    pub username: String,
+    pub needs_reauth: bool,
+    pub auto_sync: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TrackerInfo {
+    pub id: String,
+    pub name: String,
+    pub auth: TrackerAuthKind,
+    /// The app needs an OAuth client ID (supplied by the build or entered by the user).
+    pub needs_client_id: bool,
+    pub needs_client_secret: bool,
+    pub client_configured: bool,
+    pub redirect_uri: String,
+    pub accounts: Vec<TrackerAccount>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AuthRequest {
+    pub url: String,
+    pub callback_scheme: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct TrackSearchResult {
+    pub remote_id: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub summary: Option<String>,
+    pub total_chapters: u32,
+    pub publishing_status: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TrackEntry {
+    pub id: i64,
+    pub manga_id: i64,
+    pub account_id: i64,
+    pub service: String,
+    pub remote_id: String,
+    pub title: String,
+    pub remote_url: Option<String>,
+    pub total_chapters: u32,
+    pub status: TrackStatus,
+    pub progress: f64,
+    /// 0 = no score, otherwise 1…10.
+    pub score: f64,
+    pub last_synced: i64,
+    /// Local changes that could not be sent yet (offline); retried automatically.
+    pub dirty: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SyncReport {
+    pub entry: TrackEntry,
+    pub pushed: bool,
+    /// Chapters marked as read locally because the tracker was ahead.
+    pub pulled_chapters: u32,
+    /// Fields (`status`, `score`) that were changed on both sides; resolved by the conflict policy.
+    pub conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct AutoLinkSummary {
+    pub linked: u32,
+    pub unmatched: u32,
+    pub failed: u32,
+}
+
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct TrackUpdate {
+    pub status: Option<TrackStatus>,
+    pub score: Option<f64>,
+    /// Raises local reading progress (chapters up to this number become read). Never lowers it.
+    pub progress: Option<f64>,
+}
+
+/// Three-way merge of one field: `local` and `remote` against the value of the last sync.
+/// Returns the merged value and whether both sides changed it differently.
+fn merge3<T: Copy>(local: T, remote: T, base: T, eq: impl Fn(T, T) -> bool, prefer_local: bool) -> (T, bool) {
+    match (!eq(local, base), !eq(remote, base)) {
+        (false, false) => (local, false),
+        (true, false) => (local, false),
+        (false, true) => (remote, false),
+        (true, true) if eq(local, remote) => (local, false),
+        (true, true) => (if prefer_local { local } else { remote }, true),
+    }
+}
+
+struct PendingAuth {
+    state: String,
+    verifier: String,
+    redirect: String,
+}
+
+pub struct TrackingManager {
+    db: Arc<Database>,
+    vault: Arc<Vault>,
+    settings: Arc<Settings>,
+    trackers: HashMap<&'static str, Arc<dyn Tracker>>,
+    pending: Mutex<HashMap<String, PendingAuth>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+fn session_key(account_id: i64) -> String {
+    format!("tracker.account.{account_id}")
+}
+fn client_key(service: &str) -> String {
+    format!("tracker.client.{service}")
+}
+pub fn redirect_uri(service: &str) -> String {
+    format!("{CALLBACK_SCHEME}://auth/{service}")
+}
+
+impl TrackingManager {
+    pub fn new(db: Arc<Database>, vault: Arc<Vault>, settings: Arc<Settings>, http: Arc<HttpClient>) -> Self {
+        Self::with_trackers(
+            db,
+            vault,
+            settings,
+            services::all(http, &services::Endpoints::production()),
+        )
+    }
+
+    pub fn with_trackers(
+        db: Arc<Database>,
+        vault: Arc<Vault>,
+        settings: Arc<Settings>,
+        trackers: Vec<Arc<dyn Tracker>>,
+    ) -> Self {
+        Self {
+            db,
+            vault,
+            settings,
+            trackers: trackers.into_iter().map(|t| (t.id(), t)).collect(),
+            pending: Mutex::new(HashMap::new()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn tracker(&self, service: &str) -> Result<Arc<dyn Tracker>> {
+        self.trackers
+            .get(service)
+            .cloned()
+            .ok_or_else(|| VelvetError::NotFound(format!("tracker `{service}`")))
+    }
+
+    // ------------------------------------------------------------- configuration
+
+    pub fn client(&self, service: &str) -> Result<ClientConfig> {
+        let tracker = self.tracker(service)?;
+        if let Some(raw) = self.vault.get(&client_key(service))? {
+            if let Ok(cfg) = serde_json::from_str::<ClientConfig>(&raw) {
+                if !cfg.client_id.is_empty() {
+                    return Ok(cfg);
+                }
+            }
+        }
+        Ok(tracker.default_client().unwrap_or_default())
+    }
+
+    pub fn set_client(&self, service: &str, client_id: &str, client_secret: &str) -> Result<()> {
+        self.tracker(service)?;
+        if client_id.trim().is_empty() {
+            return self.vault.delete(&client_key(service));
+        }
+        let cfg = ClientConfig {
+            client_id: client_id.trim().to_string(),
+            client_secret: client_secret.trim().to_string(),
+        };
+        self.vault.put(&client_key(service), &serde_json::to_string(&cfg)?)
+    }
+
+    pub fn services(&self) -> Result<Vec<TrackerInfo>> {
+        let mut list = Vec::new();
+        for t in self.trackers.values() {
+            let cfg = self.client(t.id()).unwrap_or_default();
+            let configured = !t.needs_client_id()
+                || (!cfg.client_id.is_empty() && (!t.needs_client_secret() || !cfg.client_secret.is_empty()));
+            list.push(TrackerInfo {
+                id: t.id().to_string(),
+                name: t.name().to_string(),
+                auth: t.auth_kind(),
+                needs_client_id: t.needs_client_id(),
+                needs_client_secret: t.needs_client_secret(),
+                client_configured: configured,
+                redirect_uri: redirect_uri(t.id()),
+                accounts: self.db.accounts(Some(t.id()))?,
+            });
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(list)
+    }
+
+    // --------------------------------------------------------------- sign-in
+
+    fn check_client(&self, t: &Arc<dyn Tracker>, cfg: &ClientConfig) -> Result<()> {
+        if t.needs_client_id() && cfg.client_id.is_empty() {
+            return Err(VelvetError::Auth(format!(
+                "{} needs an application client ID. Register an app on the service (redirect URI {}) and enter its ID in the tracker settings.",
+                t.name(),
+                redirect_uri(t.id())
+            )));
+        }
+        if t.needs_client_secret() && cfg.client_secret.is_empty() {
+            return Err(VelvetError::Auth(format!("{} needs a client secret", t.name())));
+        }
+        Ok(())
+    }
+
+    /// Starts a browser sign-in. Open `url` in `ASWebAuthenticationSession` and pass the callback
+    /// URL to [`complete_auth`](Self::complete_auth).
+    pub fn begin_auth(&self, service: &str) -> Result<AuthRequest> {
+        let t = self.tracker(service)?;
+        if t.auth_kind() == TrackerAuthKind::Password {
+            return Err(VelvetError::Auth(format!("{} uses a username and password", t.name())));
+        }
+        let cfg = self.client(service)?;
+        self.check_client(&t, &cfg)?;
+        let state = random_token(32);
+        let verifier = random_token(64);
+        let redirect = redirect_uri(service);
+        let url = t.authorize_url(&cfg, &redirect, &state, &verifier)?;
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            service.to_string(),
+            PendingAuth {
+                state: state.clone(),
+                verifier,
+                redirect,
+            },
+        );
+        Ok(AuthRequest {
+            url,
+            callback_scheme: CALLBACK_SCHEME.to_string(),
+            state,
+        })
+    }
+
+    pub async fn complete_auth(&self, service: &str, callback_url: &str) -> Result<TrackerAccount> {
+        let t = self.tracker(service)?;
+        // A callback is only accepted for a sign-in this app started (and only once).
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(service)
+            .ok_or_else(|| VelvetError::Auth("no sign-in in progress for this service".into()))?;
+        let params = util::callback_params(callback_url)?;
+        if let Some(err) = params.get("error") {
+            let detail = params.get("error_description").map(String::as_str).unwrap_or("");
+            return Err(VelvetError::Auth(format!("{err} {detail}").trim().to_string()));
+        }
+        match params.get("state") {
+            Some(s) if *s != pending.state => return Err(VelvetError::Auth("state mismatch, sign-in rejected".into())),
+            None if t.auth_kind() == TrackerAuthKind::OAuthCode => {
+                return Err(VelvetError::Auth(
+                    "the callback carries no state, sign-in rejected".into(),
+                ))
+            }
+            _ => {}
+        }
+        let input = LoginInput {
+            code: params.get("code").cloned(),
+            token: params.get("access_token").cloned(),
+            expires_in: params.get("expires_in").and_then(|v| v.parse().ok()),
+            reference: params.get("reference").cloned(),
+            verifier: pending.verifier,
+            redirect_uri: pending.redirect,
+            ..Default::default()
+        };
+        let cfg = self.client(service)?;
+        let session = t.login(&cfg, &input).await?;
+        self.store_account(service, session)
+    }
+
+    pub async fn login_password(&self, service: &str, username: &str, password: &str) -> Result<TrackerAccount> {
+        let t = self.tracker(service)?;
+        if t.auth_kind() != TrackerAuthKind::Password {
+            return Err(VelvetError::Auth(format!("{} uses browser sign-in", t.name())));
+        }
+        let cfg = self.client(service)?;
+        self.check_client(&t, &cfg)?;
+        let input = LoginInput {
+            username: Some(username.trim().to_string()),
+            password: Some(password.to_string()),
+            ..Default::default()
+        };
+        let session = t.login(&cfg, &input).await?;
+        self.store_account(service, session)
+    }
+
+    fn store_account(&self, service: &str, session: Session) -> Result<TrackerAccount> {
+        if session.access_token.is_empty() || session.user_id.is_empty() {
+            return Err(VelvetError::Auth("the service returned no usable session".into()));
+        }
+        let id = self
+            .db
+            .upsert_account(service, &session.user_id, &session.username, now_s())?;
+        // If the keychain write fails the account row must not look usable.
+        if let Err(e) = self.vault.put(&session_key(id), &serde_json::to_string(&session)?) {
+            let _ = self.db.delete_account(id);
+            return Err(e);
+        }
+        self.db.account(id)
+    }
+
+    pub fn accounts(&self, service: Option<&str>) -> Result<Vec<TrackerAccount>> {
+        self.db.accounts(service)
+    }
+
+    pub fn remove_account(&self, account_id: i64) -> Result<()> {
+        self.db.account(account_id)?;
+        self.vault.delete(&session_key(account_id))?;
+        self.db.delete_account(account_id)
+    }
+
+    pub fn set_auto_sync(&self, account_id: i64, enabled: bool) -> Result<()> {
+        self.db.set_account_auto_sync(account_id, enabled)
+    }
+
+    // ---------------------------------------------------------------- sessions
+
+    fn load_session(&self, account_id: i64) -> Result<Session> {
+        let raw = self
+            .vault
+            .get(&session_key(account_id))?
+            .ok_or_else(|| VelvetError::Auth("credentials are missing, sign in again".into()))?;
+        serde_json::from_str(&raw)
+            .map_err(|_| VelvetError::Auth("stored credentials are damaged, sign in again".into()))
+    }
+
+    async fn live_session(&self, acct: &TrackerAccount, force: bool) -> Result<Session> {
+        let mut session = self.load_session(acct.id)?;
+        let expiring = session.expires_at > 0 && session.expires_at - now_s() < 60;
+        if !force && !expiring {
+            return Ok(session);
+        }
+        let _guard = self.refresh_lock.lock().await;
+        // Someone else may have refreshed while we waited.
+        let current = self.load_session(acct.id)?;
+        let still_expiring = current.expires_at > 0 && current.expires_at - now_s() < 60;
+        if current.access_token != session.access_token && !still_expiring {
+            return Ok(current);
+        }
+        session = current;
+        let tracker = self.tracker(&acct.service)?;
+        let cfg = self.client(&acct.service)?;
+        match tracker.refresh(&cfg, &session).await {
+            Ok(mut fresh) => {
+                if fresh.refresh_token.is_none() {
+                    fresh.refresh_token = session.refresh_token.clone();
+                }
+                if fresh.user_id.is_empty() {
+                    fresh.user_id = session.user_id.clone();
+                    fresh.username = session.username.clone();
+                }
+                self.vault.put(&session_key(acct.id), &serde_json::to_string(&fresh)?)?;
+                Ok(fresh)
+            }
+            Err(e) => {
+                if matches!(e, VelvetError::Auth(_)) {
+                    let _ = self.db.set_needs_reauth(acct.id, true);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs `f` with a valid session; on a rejected token refreshes once and retries.
+    async fn with_session<T, F, Fut>(&self, account_id: i64, f: F) -> Result<T>
+    where
+        F: Fn(Arc<dyn Tracker>, Session) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let acct = self.db.account(account_id)?;
+        if acct.needs_reauth {
+            return Err(VelvetError::Auth(format!("{} needs a new sign-in", acct.service)));
+        }
+        let tracker = self.tracker(&acct.service)?;
+        let session = self.live_session(&acct, false).await?;
+        match f(tracker.clone(), session).await {
+            Err(VelvetError::Auth(_)) => {
+                let session = self.live_session(&acct, true).await?;
+                match f(tracker, session).await {
+                    Err(VelvetError::Auth(m)) => {
+                        let _ = self.db.set_needs_reauth(acct.id, true);
+                        Err(VelvetError::Auth(m))
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        }
+    }
+
+    // ------------------------------------------------------------ search / bind
+
+    pub async fn search(&self, account_id: i64, query: &str) -> Result<Vec<TrackSearchResult>> {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_session(account_id, |t, s| {
+            let q = q.clone();
+            async move { t.search(&s, &q).await }
+        })
+        .await
+    }
+
+    /// Links a title to a tracker entry, imports the progress already on the tracker and
+    /// synchronises both ways.
+    pub async fn bind(&self, manga_id: i64, account_id: i64, found: TrackSearchResult) -> Result<SyncReport> {
+        self.db.get_manga(manga_id)?;
+        let rid = found.remote_id.clone();
+        let remote = self
+            .with_session(account_id, |t, s| {
+                let rid = rid.clone();
+                async move { t.fetch(&s, &rid).await }
+            })
+            .await?;
+        let local = self.db.read_progress(manga_id)?;
+        let (status, progress, score, snap, entry_id) = match &remote {
+            Some(r) => (
+                r.status,
+                r.progress.max(local),
+                r.score,
+                Some((r.status, r.progress, r.score)),
+                r.entry_id.clone(),
+            ),
+            None => (
+                if local > 0.0 {
+                    TrackStatus::Reading
+                } else {
+                    TrackStatus::PlanToRead
+                },
+                local,
+                0.0,
+                None,
+                None,
+            ),
+        };
+        let mut found = found;
+        if let Some(r) = &remote {
+            if found.total_chapters == 0 {
+                found.total_chapters = r.total_chapters;
+            }
+            if found.title.is_empty() {
+                found.title = r.title.clone();
+            }
+        }
+        let id = self.db.upsert_entry(
+            manga_id,
+            account_id,
+            &found,
+            status,
+            progress,
+            score,
+            snap,
+            entry_id.as_deref(),
+        )?;
+        self.sync_entry(id, true).await
+    }
+
+    pub fn unbind(&self, entry_id: i64) -> Result<()> {
+        self.db.delete_entry(entry_id)
+    }
+
+    pub fn entries(&self, manga_id: i64) -> Result<Vec<TrackEntry>> {
+        self.db.entries_for_manga(manga_id)
+    }
+
+    /// Applies a user edit and sends it to the tracker.
+    pub async fn update_entry(&self, entry_id: i64, update: TrackUpdate) -> Result<SyncReport> {
+        let row = self.db.entry_row(entry_id)?;
+        let status = update.status.unwrap_or(row.entry.status);
+        let score = update.score.map(|s| s.clamp(0.0, 10.0)).unwrap_or(row.entry.score);
+        self.db.set_entry_local(entry_id, status, score)?;
+        if let Some(p) = update.progress {
+            self.db.mark_read_up_to(row.entry.manga_id, p.max(0.0).floor())?;
+        }
+        self.sync_entry(entry_id, true).await
+    }
+
+    // -------------------------------------------------------------------- sync
+
+    /// Two-way synchronisation of one entry.
+    ///
+    /// * progress: the highest value wins - a tracker that is ahead marks local chapters as read,
+    ///   local progress ahead is pushed; the tracker's progress is never lowered;
+    /// * status / score: three-way merge against the snapshot of the last sync. A change on one side
+    ///   only is applied to the other; a change on both sides is a conflict resolved by
+    ///   `tracking.conflict_policy` and reported in [`SyncReport::conflicts`].
+    ///
+    /// `manual == false` (automatic updates after reading) behaves the same but never clears a
+    /// remote score. Failures other than rejected credentials leave the entry `dirty` so that it
+    /// is retried by [`sync_pending`](Self::sync_pending).
+    pub async fn sync_entry(&self, entry_id: i64, manual: bool) -> Result<SyncReport> {
+        let result = self.sync_inner(entry_id, manual).await;
+        if let Err(e) = &result {
+            if !matches!(e, VelvetError::NotFound(_)) {
+                let _ = self.db.mark_entry_dirty(entry_id, &e.to_string());
+            }
+        }
+        result
+    }
+
+    async fn sync_inner(&self, entry_id: i64, manual: bool) -> Result<SyncReport> {
+        let row = self.db.entry_row(entry_id)?;
+        let e = &row.entry;
+        let account_id = e.account_id;
+        let rid = e.remote_id.clone();
+        let remote = self
+            .with_session(account_id, |t, s| {
+                let rid = rid.clone();
+                async move { t.fetch(&s, &rid).await }
+            })
+            .await?;
+
+        let prefer_local = self.settings.get(CONFLICT_POLICY_KEY).as_deref() == Some("local");
+        let mut conflicts = Vec::new();
+        let mut pulled = 0u32;
+        let mut progress = self.db.read_progress(e.manga_id)?;
+        let (mut status, mut score) = (e.status, e.score);
+
+        if let Some(r) = &remote {
+            if r.progress > progress {
+                pulled = self.db.mark_read_up_to(e.manga_id, r.progress)?;
+                progress = r.progress;
+            }
+            let (merged, conflict) = merge3(
+                status,
+                r.status,
+                row.snap_status.unwrap_or(r.status),
+                |a, b| a == b,
+                prefer_local,
+            );
+            status = merged;
+            if conflict {
+                conflicts.push("status".to_string());
+            }
+            let (merged, conflict) = merge3(
+                score,
+                r.score,
+                row.snap_score.unwrap_or(r.score),
+                |a, b| (a - b).abs() <= 0.05,
+                prefer_local,
+            );
+            score = merged;
+            if conflict {
+                conflicts.push("score".to_string());
+            }
+        }
+        // Reading a title that was only planned starts it; reading it to the end completes it.
+        if progress > 0.0 && matches!(status, TrackStatus::PlanToRead) {
+            status = TrackStatus::Reading;
+        }
+        let total = remote
+            .as_ref()
+            .map(|r| r.total_chapters)
+            .filter(|t| *t > 0)
+            .unwrap_or(e.total_chapters);
+        if total > 0 && progress >= f64::from(total) && status == TrackStatus::Reading {
+            status = TrackStatus::Completed;
+        }
+        if !manual && remote.as_ref().is_some_and(|r| r.score > 0.0) && score == 0.0 {
+            score = remote.as_ref().map(|r| r.score).unwrap_or(0.0);
+        }
+
+        let needs_push = match &remote {
+            None => true,
+            Some(r) => r.progress < progress || r.status != status || (r.score - score).abs() > 0.05,
+        };
+        let update = EntryUpdate {
+            status,
+            progress,
+            score,
+        };
+        let (final_remote, pushed) = if !needs_push {
+            match remote.clone() {
+                Some(r) => (r, false),
+                None => return Err(VelvetError::Parse("tracker entry vanished during sync".into())),
+            }
+        } else {
+            let rid = e.remote_id.clone();
+            let existing = remote.clone();
+            let written = self
+                .with_session(account_id, |t, s| {
+                    let (rid, existing, update) = (rid.clone(), existing.clone(), update.clone());
+                    async move { t.push(&s, &rid, existing.as_ref(), &update).await }
+                })
+                .await?;
+            (written, true)
+        };
+        self.db.save_sync(
+            entry_id,
+            final_remote.entry_id.as_deref(),
+            &final_remote.title,
+            final_remote.total_chapters,
+            final_remote.status,
+            final_remote.progress.max(progress),
+            final_remote.score,
+            now_s(),
+        )?;
+        Ok(SyncReport {
+            entry: self.db.entry_row(entry_id)?.entry,
+            pushed,
+            pulled_chapters: pulled,
+            conflicts,
+        })
+    }
+
+    /// Called after chapters were read: updates every automatically synchronised entry of the title.
+    pub async fn on_chapters_read(&self, manga_id: i64) {
+        let Ok(ids) = self.db.auto_sync_entries(manga_id) else {
+            return;
+        };
+        for id in ids {
+            let _ = self.sync_entry(id, false).await;
+        }
+    }
+
+    /// Retries entries whose last update failed (offline, server error). Returns how many succeeded.
+    pub async fn sync_pending(&self) -> u32 {
+        let Ok(ids) = self.db.dirty_entries() else {
+            return 0;
+        };
+        let mut ok = 0;
+        for id in ids {
+            if self.sync_entry(id, false).await.is_ok() {
+                ok += 1;
+            }
+        }
+        ok
+    }
+
+    /// Links every favourite that has no entry on the account yet to the search result whose
+    /// title matches exactly (ignoring case and punctuation), importing the existing progress.
+    pub async fn auto_link_library(&self, account_id: i64) -> Result<AutoLinkSummary> {
+        let mut summary = AutoLinkSummary::default();
+        for (manga_id, title) in self.db.favorites_without_entry(account_id)? {
+            let results = match self.search(account_id, &title).await {
+                Ok(r) => r,
+                Err(VelvetError::Auth(m)) => return Err(VelvetError::Auth(m)),
+                Err(VelvetError::Network(m)) if m.contains("429") => {
+                    summary.failed += 1;
+                    break;
+                }
+                Err(_) => {
+                    summary.failed += 1;
+                    continue;
+                }
+            };
+            let wanted = util::normalize_title(&title);
+            match results.into_iter().find(|r| util::normalize_title(&r.title) == wanted) {
+                Some(found) => match self.bind(manga_id, account_id, found).await {
+                    Ok(_) => summary.linked += 1,
+                    Err(VelvetError::Auth(m)) => return Err(VelvetError::Auth(m)),
+                    Err(_) => summary.failed += 1,
+                },
+                None => summary.unmatched += 1,
+            }
+        }
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests;

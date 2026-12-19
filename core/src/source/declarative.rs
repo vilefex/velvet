@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{parse_chapter_number, parse_date_ms, Source};
 use crate::error::{Result, VelvetError};
+use crate::filters::{apply_to_url, Filter, FilterSelection};
 use crate::html::{extract, extract_all, parse_selector, resolve_url};
 use crate::models::*;
 use crate::net::HttpClient;
@@ -19,6 +20,12 @@ pub struct DeclarativeRules {
     #[serde(default)]
     pub latest_path: Option<String>,
     pub search_path: String,
+    /// Used instead of `search_path` when only filters are selected (no text query).
+    #[serde(default)]
+    pub filter_path: Option<String>,
+    /// Filters offered in Browse; each carries the query parameter it maps to.
+    #[serde(default)]
+    pub filters: Vec<Filter>,
     pub list: ListRules,
     pub details: DetailRules,
     pub chapters: ChapterRules,
@@ -214,6 +221,22 @@ impl Source for DeclarativeSource {
             .await
     }
 
+    async fn filters(&self) -> Result<Vec<Filter>> {
+        Ok(self.rules.filters.clone())
+    }
+
+    async fn search_filtered(&self, query: &str, page: u32, selections: &[FilterSelection]) -> Result<MangasPage> {
+        if selections.is_empty() || self.rules.filters.is_empty() {
+            return self.search(query, page).await;
+        }
+        let template = match (&self.rules.filter_path, query.is_empty()) {
+            (Some(p), true) => p,
+            _ => &self.rules.search_path,
+        };
+        let url = apply_to_url(&self.build_url(template, page, query), &self.rules.filters, selections);
+        self.list_page(url).await
+    }
+
     async fn details(&self, url: &str) -> Result<MangaInfo> {
         let html = self.http.get_text(url, Some(&self.info.base_url)).await?;
         Ok(parse_details(&html, url, &self.info.id, &self.rules.details))
@@ -282,5 +305,65 @@ mod tests {
         .unwrap();
         assert_eq!(pages[1].image_url, "https://site.test/p/2.jpg");
         assert_eq!(pages[1].index, 1);
+    }
+
+    #[tokio::test]
+    async fn filters_are_sent_to_the_site_and_legacy_manifests_still_parse() {
+        use crate::filters::{FilterKind, FilterOption};
+        use crate::testutil::{serve, MockResponse};
+
+        let server = serve(|r| {
+            assert!(r.path.starts_with("/search"), "{}", r.path);
+            MockResponse::status(200, r#"<div class="card"><a class="t" href="/m/1">Hit</a></div>"#)
+        })
+        .await;
+        let list = ListRules {
+            item: ".card".into(),
+            title: "a.t".into(),
+            url: "a.t@href".into(),
+            cover: None,
+            next_page: None,
+        };
+        let json = serde_json::json!({
+            "popular_path": "/p", "search_path": "/search?q={query}&page={page}", "filter_path": "/search?page={page}",
+            "filters": [{ "id": "genre", "name": "Genre", "kind": "multi_select", "param": "genre",
+                          "options": [{ "value": "a", "name": "A" }, { "value": "b", "name": "B" }] }],
+            "list": list, "details": {}, "chapters": { "item": "li", "url": "a@href" }, "pages": { "item": "img", "url": "@src" }
+        });
+        let rules: DeclarativeRules = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(rules.filters[0].kind, FilterKind::MultiSelect);
+        assert_eq!(
+            rules.filters[0].options[1],
+            FilterOption {
+                value: "b".into(),
+                name: "B".into()
+            }
+        );
+        let info = SourceInfo {
+            id: "d".into(),
+            name: "D".into(),
+            lang: "en".into(),
+            version: 1,
+            base_url: server.base.clone(),
+            kind: "declarative".into(),
+            supports_latest: false,
+        };
+        let http = Arc::new(HttpClient::new(std::time::Duration::ZERO).unwrap());
+        let source = DeclarativeSource::new(info, rules, http);
+        let sel = FilterSelection {
+            id: "genre".into(),
+            values: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        let page = source.search_filtered("", 2, &[sel]).await.unwrap();
+        assert_eq!(page.mangas[0].title, "Hit");
+        assert_eq!(server.seen()[0].path, "/search?page=2&genre=a&genre=b");
+
+        // manifests written before filters existed deserialize and have none
+        let mut legacy = json;
+        legacy.as_object_mut().unwrap().remove("filters");
+        legacy.as_object_mut().unwrap().remove("filter_path");
+        let rules: DeclarativeRules = serde_json::from_value(legacy).unwrap();
+        assert!(rules.filters.is_empty() && rules.filter_path.is_none());
     }
 }

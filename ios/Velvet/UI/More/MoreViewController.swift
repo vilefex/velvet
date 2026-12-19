@@ -2,7 +2,7 @@ import UIKit
 
 final class MoreViewController: UITableViewController {
     private enum Row: CaseIterable {
-        case categories, adultContent, mangalibToken, updateLibrary, cacheSize, clearCache, about
+        case categories, tracking, downloads, backups, backgroundUpdates, adultContent, mangalibToken, updateLibrary, cancelUpdate, cacheSize, clearCache, about
     }
 
     init() { super.init(style: .insetGrouped) }
@@ -21,6 +21,8 @@ final class MoreViewController: UITableViewController {
     }
 
     private static let mangalibTokenKey = "ru.mangalib.token"
+
+    @objc private func backgroundToggled(_ sender: UISwitch) { BackgroundUpdater.isEnabled = sender.isOn }
 
     /// Every extension reads this switch (`velvet.adult`) and then also lists / opens 18+ titles.
     @objc private func adultToggled(_ sender: UISwitch) {
@@ -64,6 +66,29 @@ final class MoreViewController: UITableViewController {
         case .categories:
             config.text = "Categories"; config.image = UIImage(systemName: "folder")
             cell.accessoryType = .disclosureIndicator
+        case .tracking:
+            config.text = "Tracking"; config.image = UIImage(systemName: "arrow.triangle.2.circlepath")
+            let n = ((try? core.trackerAccounts(service: nil)) ?? []).count
+            config.secondaryText = n == 0 ? nil : "\(n) account\(n == 1 ? "" : "s")"
+            cell.accessoryType = .disclosureIndicator
+        case .downloads:
+            config.text = "Downloads"; config.image = UIImage(systemName: "arrow.down.circle")
+            let active = ((try? core.downloads()) ?? []).filter { $0.state == .downloading || $0.state == .queued }.count
+            config.secondaryText = active > 0 ? "\(active) in queue" : nil
+            cell.accessoryType = .disclosureIndicator
+        case .backups:
+            config.text = "Backups"; config.image = UIImage(systemName: "externaldrive.badge.timemachine")
+            cell.accessoryType = .disclosureIndicator
+        case .backgroundUpdates:
+            config.text = "Update library in background"; config.image = UIImage(systemName: "clock.arrow.2.circlepath")
+            let toggle = UISwitch()
+            toggle.isOn = BackgroundUpdater.isEnabled
+            toggle.addTarget(self, action: #selector(backgroundToggled(_:)), for: .valueChanged)
+            cell.accessoryView = toggle
+            cell.selectionStyle = .none
+        case .cancelUpdate:
+            config.text = "Stop library update"; config.image = UIImage(systemName: "stop.circle")
+            config.secondaryText = core.isLibraryUpdateRunning() ? "Running" : nil
         case .adultContent:
             config.text = "Show 18+ content"; config.image = UIImage(systemName: "eye")
             let toggle = UISwitch()
@@ -98,6 +123,17 @@ final class MoreViewController: UITableViewController {
         switch Row.allCases[indexPath.row] {
         case .categories:
             navigationController?.pushViewController(CategoriesViewController(), animated: true)
+        case .tracking:
+            navigationController?.pushViewController(TrackingSettingsViewController(), animated: true)
+        case .downloads:
+            navigationController?.pushViewController(DownloadsViewController(), animated: true)
+        case .backups:
+            navigationController?.pushViewController(BackupViewController(), animated: true)
+        case .cancelUpdate:
+            core.cancelLibraryUpdate()
+            tableView.reloadData()
+        case .backgroundUpdates:
+            break
         case .adultContent:
             break
         case .mangalibToken:
@@ -106,8 +142,9 @@ final class MoreViewController: UITableViewController {
             Task { @MainActor [self] in
                 do {
                     let s = try await core.updateLibrary()
+                    let title = s.cancelled ? "Update stopped" : (s.offline ? "No connection" : "Library updated")
                     let alert = UIAlertController(
-                        title: "Library updated",
+                        title: title,
                         message: "\(s.updatedManga) titles checked, \(s.newChapters) new chapters, \(s.failed) failed.",
                         preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "OK", style: .default))

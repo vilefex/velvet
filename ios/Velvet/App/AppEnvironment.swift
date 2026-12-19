@@ -20,6 +20,37 @@ final class AppEnvironment {
             fatalError("Failed to start Velvet core: \(error)")
         }
         images = ImagePipeline(core: core)
+
+        // Credentials go to the Keychain; the core refuses tracker sign-in without a store.
+        core.setSecretStore(store: KeychainSecretStore())
+        applyBundledTrackerClients()
+        // Offline files are large and re-downloadable: keep them out of iCloud / device backups.
+        var downloads = URL(fileURLWithPath: core.downloadsDir())
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? downloads.setResourceValues(values)
+    }
+
+    /// OAuth application IDs injected at build time (Info.plist `VelvetTrackerClients`, see docs/FEATURES.md).
+    /// A client the user entered in the app is never overwritten.
+    private func applyBundledTrackerClients() {
+        guard let clients = Bundle.main.object(forInfoDictionaryKey: "VelvetTrackerClients") as? [String: [String: String]],
+              let services = try? core.trackerServices() else { return }
+        for service in services where !service.clientConfigured {
+            guard let entry = clients[service.id], let id = entry["id"], !id.isEmpty, !id.hasPrefix("$(") else { continue }
+            let secret = entry["secret"].flatMap { $0.hasPrefix("$(") ? nil : $0 } ?? ""
+            try? core.trackerSetClient(service: service.id, clientId: id, clientSecret: secret)
+        }
+    }
+
+    private var launched = false
+
+    /// Called when the first scene appears and whenever the app returns to the foreground.
+    func sceneDidBecomeReady() {
+        let core = self.core
+        core.downloadsResume()                       // continue the offline queue after a restart
+        Task.detached(priority: .utility) { _ = await core.trackSyncPending() }
+        launched = true
     }
 }
 
