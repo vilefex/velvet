@@ -7,6 +7,8 @@ struct CoverItem: Hashable {
     let coverURL: String?
     let referer: String?
     let badge: Int
+    /// Optional second line under the title (e.g. "12 chapters" in Downloads).
+    var subtitle: String? = nil
 }
 
 /// Cover cell with manual layout (no Auto Layout) to keep cell configuration
@@ -17,6 +19,7 @@ final class CoverCell: UICollectionViewCell {
     private let imageView = UIImageView()
     private let gradient = CAGradientLayer()
     private let titleLabel = UILabel()
+    private let subtitleLabel = UILabel()
     private let badgeLabel = UILabel()
     private var loadTask: Task<Void, Never>?
     private var currentURL: String?
@@ -41,6 +44,11 @@ final class CoverCell: UICollectionViewCell {
         titleLabel.numberOfLines = 2
         contentView.addSubview(titleLabel)
 
+        subtitleLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        subtitleLabel.textColor = UIColor.white.withAlphaComponent(0.85)
+        subtitleLabel.numberOfLines = 1
+        contentView.addSubview(subtitleLabel)
+
         badgeLabel.font = .systemFont(ofSize: 11, weight: .bold)
         badgeLabel.textColor = .white
         badgeLabel.backgroundColor = Theme.accent
@@ -58,12 +66,14 @@ final class CoverCell: UICollectionViewCell {
         let b = contentView.bounds
         imageView.frame = b
         let titleHeight = ceil(titleLabel.sizeThatFits(CGSize(width: b.width - 12, height: .greatestFiniteMagnitude)).height)
-        let gradientHeight = min(b.height, titleHeight + 40)
+        let subtitleHeight: CGFloat = subtitleLabel.isHidden ? 0 : 16
+        let gradientHeight = min(b.height, titleHeight + subtitleHeight + 40)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         gradient.frame = CGRect(x: 0, y: b.height - gradientHeight, width: b.width, height: gradientHeight)
         CATransaction.commit()
-        titleLabel.frame = CGRect(x: 6, y: b.height - titleHeight - 6, width: b.width - 12, height: titleHeight)
+        titleLabel.frame = CGRect(x: 6, y: b.height - titleHeight - subtitleHeight - 6, width: b.width - 12, height: titleHeight)
+        subtitleLabel.frame = CGRect(x: 6, y: b.height - subtitleHeight - 6, width: b.width - 12, height: subtitleHeight)
         if !badgeLabel.isHidden {
             let w = max(20, ceil(badgeLabel.intrinsicContentSize.width) + 10)
             badgeLabel.frame = CGRect(x: 6, y: 6, width: w, height: 18)
@@ -80,6 +90,8 @@ final class CoverCell: UICollectionViewCell {
 
     func configure(with item: CoverItem) {
         titleLabel.text = item.title
+        subtitleLabel.text = item.subtitle
+        subtitleLabel.isHidden = item.subtitle == nil
         badgeLabel.isHidden = item.badge <= 0
         badgeLabel.text = item.badge > 0 ? "\(item.badge)" : nil
         setNeedsLayout()

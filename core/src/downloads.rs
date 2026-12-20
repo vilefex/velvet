@@ -29,6 +29,38 @@ const PAGE_CONCURRENCY: usize = 4;
 const PAGE_ATTEMPTS: u32 = 3;
 /// Prefix of the image URLs handed to the reader for downloaded pages.
 pub const FILE_SCHEME: &str = "file://";
+/// Sub-directory (of the downloads directory) with one stored cover per title.
+const COVERS_DIR: &str = "covers";
+/// Message of a download that failed because the device was offline (retried automatically
+/// when the connection returns).
+pub const OFFLINE_ERROR: &str = "No connection to the source. It will be retried when you are online.";
+/// Message of a download that stopped because the disk is full.
+pub const STORAGE_FULL_ERROR: &str = "Not enough free storage on this device. Free some space and resume.";
+
+fn is_storage_full(e: &VelvetError) -> bool {
+    match e {
+        VelvetError::Io(m) => {
+            let m = m.to_lowercase();
+            m.contains("no space left") || m.contains("os error 28") || m.contains("quota") || m.contains("disk full")
+        }
+        _ => false,
+    }
+}
+
+/// Turns a failure into the text shown on the chapter (`Failed: ...`).
+fn explain(e: &VelvetError) -> String {
+    if is_storage_full(e) {
+        return STORAGE_FULL_ERROR.to_string();
+    }
+    match e {
+        VelvetError::Network(m) if m.contains("HTTP 404") || m.contains("HTTP 410") => {
+            format!("A page is no longer available on the source ({m})")
+        }
+        VelvetError::Network(m) if m.contains("HTTP ") => format!("The source answered with an error ({m})"),
+        VelvetError::Network(_) => OFFLINE_ERROR.to_string(),
+        other => other.to_string(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DownloadState {
@@ -72,6 +104,30 @@ pub struct DownloadItem {
     pub pages_done: u32,
     pub bytes: u64,
     pub error: Option<String>,
+    pub scanlator: Option<String>,
+    pub date_upload: i64,
+    pub read: bool,
+}
+
+/// One card of the Downloads library: a title (of one specific source) with offline chapters
+/// or downloads in progress. Grouping is by the stored title row (`source_id` + url), so two
+/// editions that merely share a name are never merged.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DownloadedManga {
+    pub manga_id: i64,
+    pub title: String,
+    pub source_id: String,
+    /// Name of the extension, or its id when the extension was removed (reading keeps working).
+    pub source_name: String,
+    /// `file://` URL of the cover stored next to the downloads (independent of the image cache);
+    /// the remote URL only until the stored copy exists.
+    pub cover_url: Option<String>,
+    pub chapters_downloaded: u32,
+    /// Queued, downloading or paused.
+    pub chapters_active: u32,
+    pub chapters_failed: u32,
+    pub bytes: u64,
+    pub last_downloaded_at: i64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -177,7 +233,77 @@ impl DownloadManager {
             control: Mutex::new(Control::default()),
         });
         manager.gc();
+        // Titles downloaded before covers were stored get theirs now (best effort, needs a network).
+        let this = manager.clone();
+        manager.handle.spawn(async move {
+            for id in this.db.download_manga_ids().unwrap_or_default() {
+                let _ = tokio::time::timeout(Duration::from_secs(20), this.ensure_cover(id)).await;
+            }
+        });
         Ok(manager)
+    }
+
+    fn covers_dir(&self) -> PathBuf {
+        self.dir.join(COVERS_DIR)
+    }
+
+    /// Where the cover of a title is kept for as long as it has downloads.
+    pub fn cover_path(&self, manga_id: i64) -> PathBuf {
+        self.covers_dir().join(format!("{manga_id}.img"))
+    }
+
+    /// Stores the cover of a title next to its downloads (the image cache may be cleared at any time).
+    async fn ensure_cover(&self, manga_id: i64) {
+        let dest = self.cover_path(manga_id);
+        if std::fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
+            return;
+        }
+        let Ok(manga) = self.db.get_manga(manga_id) else {
+            return;
+        };
+        let Some(url) = manga.info.cover_url.filter(|u| u.starts_with("http")) else {
+            return;
+        };
+        let referer = self
+            .extensions
+            .get(&manga.info.source_id)
+            .ok()
+            .map(|s| s.info().base_url);
+        if std::fs::create_dir_all(self.covers_dir()).is_err() {
+            return;
+        }
+        if self.http.download(&url, referer.as_deref(), &dest).await.is_err() {
+            let _ = std::fs::remove_file(&dest);
+        }
+    }
+
+    /// The Downloads library: every title with offline chapters or downloads in progress.
+    pub fn library(&self) -> Result<Vec<DownloadedManga>> {
+        let names: std::collections::HashMap<String, String> =
+            self.extensions.list().into_iter().map(|s| (s.id, s.name)).collect();
+        let mut list = self.db.downloaded_manga()?;
+        for m in &mut list {
+            m.source_name = names.get(&m.source_id).cloned().unwrap_or_else(|| m.source_id.clone());
+            let cover = self.cover_path(m.manga_id);
+            if cover.is_file() {
+                m.cover_url = Some(format!("{FILE_SCHEME}{}", cover.to_string_lossy()));
+            }
+        }
+        Ok(list)
+    }
+
+    /// Every download (any state) of one title in the order of its chapter list (newest first).
+    pub fn manga_downloads(&self, manga_id: i64) -> Result<Vec<DownloadItem>> {
+        self.db.downloads_of_manga(manga_id)
+    }
+
+    /// Re-queues the downloads that failed only because the device was offline.
+    pub fn retry_offline_failures(self: &Arc<Self>) -> Result<u32> {
+        let n = self.db.requeue_offline_failures()?;
+        if n > 0 {
+            self.resume_queue();
+        }
+        Ok(n)
     }
 
     pub fn dir(&self) -> &Path {
@@ -273,8 +399,16 @@ impl DownloadManager {
         if let Some(manga_id) = manga_id {
             let dir = self.chapter_dir(manga_id, chapter_id);
             let _ = std::fs::remove_dir_all(&dir);
-            // removing the last chapter removes the (now empty) manga directory too
+            // removing the last chapter removes the (now empty) manga directory and the cover too
             let _ = std::fs::remove_dir(self.dir.join(manga_id.to_string()));
+            if self
+                .db
+                .download_chapters_of(manga_id)
+                .map(|c| c.is_empty())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(self.cover_path(manga_id));
+            }
         }
         Ok(())
     }
@@ -284,6 +418,7 @@ impl DownloadManager {
             self.delete_chapter(id)?;
         }
         let _ = std::fs::remove_dir_all(self.dir.join(manga_id.to_string()));
+        let _ = std::fs::remove_file(self.cover_path(manga_id));
         Ok(())
     }
 
@@ -373,6 +508,20 @@ impl DownloadManager {
                 }
             }
             let _ = std::fs::remove_dir(manga_dir.path());
+        }
+        // covers of titles that have no download any more
+        let with_downloads: std::collections::HashSet<i64> = known.iter().map(|k| k.0).collect();
+        if let Ok(rd) = std::fs::read_dir(self.covers_dir()) {
+            for cover in rd.flatten() {
+                let id = cover
+                    .path()
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.parse::<i64>().ok());
+                if !id.is_some_and(|i| with_downloads.contains(&i)) {
+                    let _ = std::fs::remove_file(cover.path());
+                }
+            }
         }
     }
 
@@ -485,7 +634,14 @@ impl DownloadManager {
                 Ok(Outcome::Done) => self.db.finish_download(id, DownloadState::Completed, None),
                 Ok(Outcome::Stopped(Stop::Pause)) => self.db.finish_download(id, DownloadState::Paused, None),
                 Ok(Outcome::Stopped(_)) => Ok(()),
-                Err(e) => self.db.finish_download(id, DownloadState::Failed, Some(&e.to_string())),
+                Err(e) => {
+                    let failed = self.db.finish_download(id, DownloadState::Failed, Some(&explain(&e)));
+                    if is_storage_full(&e) {
+                        // every further chapter would fail the same way: hold the queue
+                        let _ = self.db.pause_all_downloads();
+                    }
+                    failed
+                }
             };
         }
     }
@@ -504,6 +660,7 @@ impl DownloadManager {
         let dir = self.chapter_dir(chapter.manga_id, id);
         std::fs::create_dir_all(&dir)?;
         let _ = std::fs::remove_file(dir.join("meta.json"));
+        let _ = tokio::time::timeout(Duration::from_secs(20), self.ensure_cover(chapter.manga_id)).await;
         let referer = Some(source.info().base_url);
         let total = pages.len() as u32;
         let mut done = 0u32;
@@ -512,10 +669,17 @@ impl DownloadManager {
         let mut tasks: JoinSet<Result<u64>> = JoinSet::new();
         for (i, page) in pages.iter().enumerate() {
             let dest = dir.join(page_name(i));
-            if let Ok(meta) = std::fs::metadata(&dest) {
-                done += 1;
-                bytes += meta.len();
-                continue;
+            match std::fs::metadata(&dest) {
+                // already on disk: never fetched again (an empty file is a leftover, not a page)
+                Ok(meta) if meta.len() > 0 => {
+                    done += 1;
+                    bytes += meta.len();
+                    continue;
+                }
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                Err(_) => {}
             }
             let (http, gate, url, referer) = (self.http.clone(), gate.clone(), page.image_url.clone(), referer.clone());
             tasks.spawn(async move {
@@ -648,7 +812,9 @@ impl Database {
     /// Downloading → `state`; ignored when the user already moved the download elsewhere.
     pub fn finish_download(&self, id: i64, state: DownloadState, error: Option<&str>) -> Result<()> {
         self.lock().execute(
-            "UPDATE download SET state = ?2, error = ?3 WHERE chapter_id = ?1 AND state = 1",
+            "UPDATE download SET state = ?2, error = ?3,
+                completed_at = CASE WHEN ?2 = 4 THEN CAST(strftime('%s', 'now') AS INTEGER) * 1000 ELSE completed_at END
+             WHERE chapter_id = ?1 AND state = 1",
             params![id, state.to_i64(), error],
         )?;
         Ok(())
@@ -768,8 +934,8 @@ impl Database {
         now: i64,
     ) -> Result<()> {
         self.lock().execute(
-            "INSERT INTO download (chapter_id, manga_id, state, position, pages_total, pages_done, bytes, created_at, updated_at)
-             VALUES (?1, ?2, 4, 0, ?3, ?3, ?4, ?5, ?5)
+            "INSERT INTO download (chapter_id, manga_id, state, position, pages_total, pages_done, bytes, created_at, updated_at, completed_at)
+             VALUES (?1, ?2, 4, 0, ?3, ?3, ?4, ?5, ?5, ?5)
              ON CONFLICT (chapter_id) DO UPDATE SET state = 4, pages_total = ?3, pages_done = ?3, bytes = ?4, error = NULL",
             params![chapter_id, manga_id, pages, bytes as i64, now],
         )?;
@@ -777,15 +943,33 @@ impl Database {
     }
 
     pub fn list_downloads(&self) -> Result<Vec<DownloadItem>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT d.chapter_id, d.manga_id, m.title, c.name, c.number, d.state, d.pages_total, d.pages_done, d.bytes, d.error
-             FROM download d JOIN chapter c ON c.id = d.chapter_id JOIN manga m ON m.id = d.manga_id
-             ORDER BY CASE d.state WHEN 1 THEN 0 WHEN 0 THEN 1 WHEN 2 THEN 2 WHEN 3 THEN 3 ELSE 4 END,
+        self.query_downloads(
+            "",
+            "ORDER BY CASE d.state WHEN 1 THEN 0 WHEN 0 THEN 1 WHEN 2 THEN 2 WHEN 3 THEN 3 ELSE 4 END,
                       d.position, d.updated_at DESC, c.number DESC",
-        )?;
+            params![],
+        )
+    }
+
+    /// All downloads of a title in the order of its chapter list.
+    pub fn downloads_of_manga(&self, manga_id: i64) -> Result<Vec<DownloadItem>> {
+        self.query_downloads(
+            "WHERE d.manga_id = ?1",
+            "ORDER BY c.source_order ASC, c.id ASC",
+            params![manga_id],
+        )
+    }
+
+    fn query_downloads(&self, filter: &str, order: &str, args: impl rusqlite::Params) -> Result<Vec<DownloadItem>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT d.chapter_id, d.manga_id, m.title, c.name, c.number, d.state, d.pages_total, d.pages_done,
+                    d.bytes, d.error, c.scanlator, c.date_upload, c.read
+             FROM download d JOIN chapter c ON c.id = d.chapter_id JOIN manga m ON m.id = d.manga_id
+             {filter} {order}"
+        ))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(args, |r| {
                 Ok(DownloadItem {
                     chapter_id: r.get(0)?,
                     manga_id: r.get(1)?,
@@ -797,10 +981,60 @@ impl Database {
                     pages_done: r.get::<_, i64>(7)? as u32,
                     bytes: r.get::<_, i64>(8)? as u64,
                     error: r.get(9)?,
+                    scanlator: r.get(10)?,
+                    date_upload: r.get(11)?,
+                    read: r.get::<_, i64>(12)? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// One row per stored title that has downloads (any state), by title.
+    pub fn downloaded_manga(&self) -> Result<Vec<DownloadedManga>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.title, m.source_id, m.cover_url,
+                    SUM(d.state = 4), SUM(d.state IN (0, 1, 2)), SUM(d.state = 3), SUM(d.bytes),
+                    MAX(d.completed_at)
+             FROM download d JOIN manga m ON m.id = d.manga_id
+             GROUP BY m.id ORDER BY m.title COLLATE NOCASE, m.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let source_id: String = r.get(2)?;
+                Ok(DownloadedManga {
+                    manga_id: r.get(0)?,
+                    title: r.get(1)?,
+                    source_name: source_id.clone(),
+                    source_id,
+                    cover_url: r.get(3)?,
+                    chapters_downloaded: r.get::<_, i64>(4)? as u32,
+                    chapters_active: r.get::<_, i64>(5)? as u32,
+                    chapters_failed: r.get::<_, i64>(6)? as u32,
+                    bytes: r.get::<_, i64>(7)? as u64,
+                    last_downloaded_at: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn download_manga_ids(&self) -> Result<Vec<i64>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT DISTINCT manga_id FROM download")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(rows)
+    }
+
+    /// Failed → queued for the downloads that failed because the device was offline.
+    pub fn requeue_offline_failures(&self) -> Result<u32> {
+        Ok(self.lock().execute(
+            "UPDATE download SET state = 0, error = NULL WHERE state = 3 AND error = ?1",
+            params![OFFLINE_ERROR],
+        )? as u32)
     }
 }
 
@@ -1041,5 +1275,187 @@ mod tests {
         fx.db.insert_completed_download(ch, fx.manga, 2, 10, 1).unwrap();
         assert!(fx.mgr.offline_pages(ch).is_none());
         assert_eq!(state(&fx, ch), DownloadState::Failed);
+    }
+
+    fn other_edition(db: &Database, source: &str) -> (i64, i64) {
+        let manga = db
+            .upsert_manga(&MangaInfo {
+                source_id: source.into(),
+                url: "/m".into(),
+                title: "Offline".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        db.sync_chapters(
+            manga,
+            &[ChapterInfo {
+                url: "/c/9".into(),
+                name: "Ch 9".into(),
+                number: 9.0,
+                scanlator: None,
+                date_upload: 0,
+                alt: false,
+            }],
+            1,
+        )
+        .unwrap();
+        (manga, db.chapters(manga).unwrap()[0].id)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn library_groups_per_title_and_source_and_keeps_covers_offline() {
+        let server = serve(|r| MockResponse::status(200, &format!("IMG{}", r.path))).await;
+        let fx = fixture(&server).await;
+        // the cover is stored with the downloads, not in the (clearable) image cache
+        fx.db
+            .upsert_manga(&MangaInfo {
+                source_id: "off".into(),
+                url: "/m".into(),
+                title: "Offline".into(),
+                cover_url: Some(format!("{}/cover.png", server.base)),
+                ..Default::default()
+            })
+            .unwrap();
+        // a second edition with the very same title from another source must stay separate
+        let (other, other_ch) = other_edition(&fx.db, "gone");
+        assert!(fx.mgr.library().unwrap().is_empty());
+
+        fx.mgr.enqueue(&fx.chapters, 5).unwrap();
+        fx.mgr.enqueue(&[other_ch], 5).unwrap();
+        wait_for(|| fx.chapters.iter().all(|c| state(&fx, *c) == DownloadState::Completed)).await;
+        wait_for(|| state(&fx, other_ch) == DownloadState::Failed).await;
+
+        let library = fx.mgr.library().unwrap();
+        assert_eq!(library.len(), 2, "{library:?}");
+        let main = library.iter().find(|m| m.manga_id == fx.manga).unwrap();
+        assert_eq!(
+            (main.chapters_downloaded, main.chapters_active, main.chapters_failed),
+            (2, 0, 0)
+        );
+        assert_eq!(
+            (main.title.as_str(), main.source_id.as_str(), main.source_name.as_str()),
+            ("Offline", "off", "Off")
+        );
+        assert!(main.bytes > 0 && main.last_downloaded_at > 0);
+        let ghost = library.iter().find(|m| m.manga_id == other).unwrap();
+        // the extension is not installed: the card still shows, named by its id, with the failure
+        assert_eq!(
+            (
+                ghost.chapters_downloaded,
+                ghost.chapters_failed,
+                ghost.source_name.as_str()
+            ),
+            (0, 1, "gone")
+        );
+
+        let cover = main.cover_url.clone().unwrap();
+        assert!(cover.starts_with(FILE_SCHEME), "{cover}");
+        assert_eq!(
+            std::fs::read_to_string(fx.mgr.resolve_local(&cover).unwrap()).unwrap(),
+            "IMG/cover.png"
+        );
+
+        // chapter list of the title: newest first, like the title page
+        let names: Vec<String> = fx
+            .mgr
+            .manga_downloads(fx.manga)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.chapter_name)
+            .collect();
+        assert_eq!(names, ["Ch 2", "Ch 1"]);
+        let readable = fx.db.downloaded_chapters(fx.manga).unwrap();
+        assert_eq!(readable.iter().map(|c| c.number).collect::<Vec<_>>(), [2.0, 1.0]);
+        assert!(fx.db.downloaded_chapters(other).unwrap().is_empty());
+
+        // deleting one chapter keeps the card and its cover; the last one removes both
+        fx.mgr.delete_chapter(fx.chapters[0]).unwrap();
+        let library = fx.mgr.library().unwrap();
+        assert_eq!(
+            library
+                .iter()
+                .find(|m| m.manga_id == fx.manga)
+                .unwrap()
+                .chapters_downloaded,
+            1
+        );
+        assert!(fx.mgr.cover_path(fx.manga).is_file());
+        fx.mgr.delete_manga(fx.manga).unwrap();
+        assert!(!fx.mgr.cover_path(fx.manga).exists());
+        assert_eq!(fx.mgr.library().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn downloaded_chapters_survive_the_source_dropping_them() {
+        let server = serve(|r| MockResponse::status(200, &format!("IMG{}", r.path))).await;
+        let fx = fixture(&server).await;
+        let ch1 = *fx.chapters.last().unwrap();
+        fx.mgr.enqueue(&[ch1], 5).unwrap();
+        wait_for(|| state(&fx, ch1) == DownloadState::Completed).await;
+
+        // the source now lists only chapter 2: chapter 1 is kept because it is on the device
+        let only_two = ChapterInfo {
+            url: "/c/2".into(),
+            name: "Ch 2".into(),
+            number: 2.0,
+            scanlator: None,
+            date_upload: 0,
+            alt: false,
+        };
+        fx.db.sync_chapters(fx.manga, &[only_two], 9).unwrap();
+        assert_eq!(fx.mgr.offline_pages(ch1).unwrap().len(), 4);
+        assert_eq!(fx.db.downloaded_chapters(fx.manga).unwrap().len(), 1);
+        // the title page still lists it next to the chapter the source does have
+        assert_eq!(fx.db.chapters(fx.manga).unwrap().len(), 2);
+        fx.mgr.gc();
+        assert!(fx.mgr.offline_pages(ch1).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failures_are_explained_and_offline_ones_retry() {
+        assert_eq!(
+            explain(&VelvetError::Io("No space left on device (os error 28)".into())),
+            STORAGE_FULL_ERROR
+        );
+        assert_eq!(
+            explain(&VelvetError::Network("error sending request".into())),
+            OFFLINE_ERROR
+        );
+        assert!(explain(&VelvetError::Network("HTTP 404 for http://x/1".into())).contains("no longer available"));
+        assert!(explain(&VelvetError::Network("HTTP 503 for http://x/1".into())).contains("answered with an error"));
+
+        // a page the source no longer has fails the chapter with a readable reason...
+        let server = serve(|r| {
+            if r.path == "/img/c/1/3" {
+                MockResponse::status(404, "gone")
+            } else {
+                MockResponse::status(200, &format!("IMG{}", r.path))
+            }
+        })
+        .await;
+        let fx = fixture(&server).await;
+        let (ch2, ch1) = (fx.chapters[0], fx.chapters[1]);
+        fx.mgr.enqueue(&[ch1], 5).unwrap();
+        wait_for(|| state(&fx, ch1) == DownloadState::Failed).await;
+        let item = fx
+            .mgr
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.chapter_id == ch1)
+            .unwrap();
+        assert!(item.error.unwrap().contains("no longer available"));
+        // ...and the pages that did arrive are kept for the retry instead of being fetched again
+        assert!(fx.mgr.offline_pages(ch1).is_none());
+        assert!(fx.mgr.staging_dir_for(fx.manga, ch1).join("0000.img").is_file());
+
+        // only "offline" failures are restarted automatically when the connection returns
+        fx.db.enqueue_download(ch2, 6).unwrap();
+        fx.db
+            .set_download_state(ch2, DownloadState::Failed, Some(OFFLINE_ERROR))
+            .unwrap();
+        assert_eq!(fx.mgr.retry_offline_failures().unwrap(), 1);
+        wait_for(|| state(&fx, ch2) == DownloadState::Completed).await;
+        assert_eq!(state(&fx, ch1), DownloadState::Failed);
     }
 }

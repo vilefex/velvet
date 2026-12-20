@@ -22,4 +22,21 @@ extension UIViewController {
             showError(error)
         }
     }
+
+    /// Opens the regular reader on a downloaded chapter. Previous / next chapter then move between the
+    /// chapters that are on the device, so reading never needs a connection.
+    func presentDownloadedReader(mangaID: Int64, chapterID: Int64) {
+        do {
+            let chapters = try core.downloadedChapters(mangaId: mangaID)
+            guard chapters.contains(where: { $0.id == chapterID }) else {
+                showError(VelvetError.NotFound(message: "This chapter is no longer downloaded."))
+                return
+            }
+            let reader = ReaderViewController(mangaID: mangaID, chapters: chapters, startChapterID: chapterID)
+            reader.modalPresentationStyle = .fullScreen
+            present(reader, animated: true)
+        } catch {
+            showError(error)
+        }
+    }
 }

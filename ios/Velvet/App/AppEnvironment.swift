@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Owns the single Rust core instance. Everything that is not UI lives behind it.
 final class AppEnvironment {
@@ -23,7 +24,8 @@ final class AppEnvironment {
 
         // Credentials go to the Keychain; the core refuses tracker sign-in without a store.
         core.setSecretStore(store: KeychainSecretStore())
-        applyBundledTrackerClients()
+        configureTrackerApps()
+        watchConnectivity()
         // Offline files are large and re-downloadable: keep them out of iCloud / device backups.
         var downloads = URL(fileURLWithPath: core.downloadsDir())
         var values = URLResourceValues()
@@ -31,25 +33,48 @@ final class AppEnvironment {
         try? downloads.setResourceValues(values)
     }
 
-    /// OAuth application IDs injected at build time (Info.plist `VelvetTrackerClients`, see docs/FEATURES.md).
-    /// A client the user entered in the app is never overwritten.
-    private func applyBundledTrackerClients() {
-        guard let clients = Bundle.main.object(forInfoDictionaryKey: "VelvetTrackerClients") as? [String: [String: String]],
-              let services = try? core.trackerServices() else { return }
-        for service in services where !service.clientConfigured {
-            guard let entry = clients[service.id], let id = entry["id"], !id.isEmpty, !id.hasPrefix("$(") else { continue }
-            let secret = entry["secret"].flatMap { $0.hasPrefix("$(") ? nil : $0 } ?? ""
-            try? core.trackerSetClient(service: service.id, clientId: id, clientSecret: secret)
+    /// The OAuth applications Velvet is published with (Info.plist `VelvetTrackerApps`, filled from
+    /// `Config/TrackerApps.xcconfig`) and the token broker URL. The user never enters any of this.
+    private func configureTrackerApps() {
+        func usable(_ value: String?) -> String? {
+            guard let v = value?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, !v.hasPrefix("$(") else { return nil }
+            return v
         }
+        let ids = Bundle.main.object(forInfoDictionaryKey: "VelvetTrackerApps") as? [String: String] ?? [:]
+        let apps = ids.compactMap { service, id in
+            usable(id).map { TrackerApp(service: service, clientId: $0) }
+        }
+        let broker = usable(Bundle.main.object(forInfoDictionaryKey: "VelvetTokenBrokerURL") as? String) ?? ""
+        core.configureTrackerApps(apps: apps, tokenBroker: broker)
     }
 
+    /// Restarts what stopped for lack of a connection (offline downloads, tracker updates) as soon as
+    /// the network is back.
+    private func watchConnectivity() {
+        let monitor = NWPathMonitor()
+        var wasOnline = false
+        monitor.pathUpdateHandler = { [core] path in
+            let online = path.status == .satisfied
+            defer { wasOnline = online }
+            guard online, !wasOnline else { return }
+            _ = core.downloadsNetworkRestored()
+            Task.detached(priority: .utility) { _ = await core.trackSyncPending() }
+        }
+        monitor.start(queue: DispatchQueue(label: "app.velvet.connectivity", qos: .utility))
+        connectivity = monitor
+    }
+
+    private var connectivity: NWPathMonitor?
     private var launched = false
 
     /// Called when the first scene appears and whenever the app returns to the foreground.
     func sceneDidBecomeReady() {
         let core = self.core
         core.downloadsResume()                       // continue the offline queue after a restart
-        Task.detached(priority: .utility) { _ = await core.trackSyncPending() }
+        Task.detached(priority: .utility) {
+            _ = await core.trackRefreshSessions()   // renew expiring tokens, flag dead sessions
+            _ = await core.trackSyncPending()
+        }
         launched = true
     }
 }

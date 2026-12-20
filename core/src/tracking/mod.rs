@@ -12,7 +12,7 @@ pub mod util;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,8 @@ use util::{now_s, random_token};
 pub const CALLBACK_SCHEME: &str = "velvet";
 /// Setting: `local` keeps local status / score on conflicts, anything else (default) the tracker's.
 pub const CONFLICT_POLICY_KEY: &str = "tracking.conflict_policy";
+/// Tokens that expire within this many seconds are renewed proactively (3 days).
+const SESSION_RENEW_AHEAD_S: i64 = 3 * 24 * 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, Serialize, Deserialize)]
 pub enum TrackStatus {
@@ -81,6 +83,10 @@ pub struct ClientConfig {
     pub client_id: String,
     #[serde(default)]
     pub client_secret: String,
+    /// Base URL of Velvet's token broker. Set for services whose token endpoint needs a client
+    /// secret: the broker holds the secret, so the app (and the user) never see one.
+    #[serde(default)]
+    pub token_proxy: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -184,6 +190,8 @@ pub struct TrackerAccount {
     pub needs_reauth: bool,
     pub auto_sync: bool,
     pub created_at: i64,
+    /// Why the account needs attention (expired / revoked session), shown next to "sign in again".
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -191,12 +199,26 @@ pub struct TrackerInfo {
     pub id: String,
     pub name: String,
     pub auth: TrackerAuthKind,
-    /// The app needs an OAuth client ID (supplied by the build or entered by the user).
-    pub needs_client_id: bool,
-    pub needs_client_secret: bool,
-    pub client_configured: bool,
+    /// Sign-in can be started with this build (its application is registered, or the service
+    /// needs none). The user never enters application credentials.
+    pub available: bool,
+    /// Why sign-in is unavailable (an unregistered application in a custom build).
+    pub unavailable_reason: Option<String>,
     pub redirect_uri: String,
     pub accounts: Vec<TrackerAccount>,
+}
+
+/// The public identifier of Velvet's own OAuth application on a service, supplied by the build.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TrackerApp {
+    pub service: String,
+    pub client_id: String,
+}
+
+#[derive(Default)]
+struct AppRegistry {
+    ids: HashMap<String, String>,
+    broker: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -286,6 +308,7 @@ pub struct TrackingManager {
     settings: Arc<Settings>,
     trackers: HashMap<&'static str, Arc<dyn Tracker>>,
     pending: Mutex<HashMap<String, PendingAuth>>,
+    apps: RwLock<AppRegistry>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
@@ -321,6 +344,7 @@ impl TrackingManager {
             settings,
             trackers: trackers.into_iter().map(|t| (t.id(), t)).collect(),
             pending: Mutex::new(HashMap::new()),
+            apps: RwLock::new(AppRegistry::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -334,6 +358,20 @@ impl TrackingManager {
 
     // ------------------------------------------------------------- configuration
 
+    /// Registers the applications Velvet is published with (public client IDs from the build) and
+    /// the token broker for services that need a client secret.
+    pub fn configure_apps(&self, apps: Vec<TrackerApp>, token_broker: &str) {
+        let mut reg = self.apps.write().unwrap_or_else(|p| p.into_inner());
+        reg.ids = apps
+            .into_iter()
+            .filter(|a| !a.client_id.trim().is_empty())
+            .map(|a| (a.service, a.client_id.trim().to_string()))
+            .collect();
+        reg.broker = token_broker.trim().trim_end_matches('/').to_string();
+    }
+
+    /// The application used for a service: an explicit override ([`set_client`](Self::set_client),
+    /// developer / test use), else the build's own application, else the service's public client.
     pub fn client(&self, service: &str) -> Result<ClientConfig> {
         let tracker = self.tracker(service)?;
         if let Some(raw) = self.vault.get(&client_key(service))? {
@@ -343,9 +381,18 @@ impl TrackingManager {
                 }
             }
         }
-        Ok(tracker.default_client().unwrap_or_default())
+        let mut cfg = tracker.default_client().unwrap_or_default();
+        let reg = self.apps.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = reg.ids.get(service) {
+            cfg.client_id = id.clone();
+        }
+        if tracker.needs_client_secret() {
+            cfg.token_proxy = reg.broker.clone();
+        }
+        Ok(cfg)
     }
 
+    /// Developer / test override of the application of a service. The app itself never asks for it.
     pub fn set_client(&self, service: &str, client_id: &str, client_secret: &str) -> Result<()> {
         self.tracker(service)?;
         if client_id.trim().is_empty() {
@@ -354,23 +401,39 @@ impl TrackingManager {
         let cfg = ClientConfig {
             client_id: client_id.trim().to_string(),
             client_secret: client_secret.trim().to_string(),
+            token_proxy: String::new(),
         };
         self.vault.put(&client_key(service), &serde_json::to_string(&cfg)?)
+    }
+
+    /// `None` when sign-in can start, otherwise why it cannot.
+    fn unavailable(&self, t: &Arc<dyn Tracker>, cfg: &ClientConfig) -> Option<String> {
+        if t.needs_client_id() && cfg.client_id.is_empty() {
+            return Some(format!(
+                "This build of Velvet has no registered {} application (see docs/TRACKER_APPS.md).",
+                t.name()
+            ));
+        }
+        if t.needs_client_secret() && cfg.client_secret.is_empty() && cfg.token_proxy.is_empty() {
+            return Some(format!(
+                "{} needs Velvet's token broker, which is not configured in this build (see docs/TRACKER_APPS.md).",
+                t.name()
+            ));
+        }
+        None
     }
 
     pub fn services(&self) -> Result<Vec<TrackerInfo>> {
         let mut list = Vec::new();
         for t in self.trackers.values() {
             let cfg = self.client(t.id()).unwrap_or_default();
-            let configured = !t.needs_client_id()
-                || (!cfg.client_id.is_empty() && (!t.needs_client_secret() || !cfg.client_secret.is_empty()));
+            let reason = self.unavailable(t, &cfg);
             list.push(TrackerInfo {
                 id: t.id().to_string(),
                 name: t.name().to_string(),
                 auth: t.auth_kind(),
-                needs_client_id: t.needs_client_id(),
-                needs_client_secret: t.needs_client_secret(),
-                client_configured: configured,
+                available: reason.is_none(),
+                unavailable_reason: reason,
                 redirect_uri: redirect_uri(t.id()),
                 accounts: self.db.accounts(Some(t.id()))?,
             });
@@ -382,17 +445,10 @@ impl TrackingManager {
     // --------------------------------------------------------------- sign-in
 
     fn check_client(&self, t: &Arc<dyn Tracker>, cfg: &ClientConfig) -> Result<()> {
-        if t.needs_client_id() && cfg.client_id.is_empty() {
-            return Err(VelvetError::Auth(format!(
-                "{} needs an application client ID. Register an app on the service (redirect URI {}) and enter its ID in the tracker settings.",
-                t.name(),
-                redirect_uri(t.id())
-            )));
+        match self.unavailable(t, cfg) {
+            Some(reason) => Err(VelvetError::Auth(reason)),
+            None => Ok(()),
         }
-        if t.needs_client_secret() && cfg.client_secret.is_empty() {
-            return Err(VelvetError::Auth(format!("{} needs a client secret", t.name())));
-        }
-        Ok(())
     }
 
     /// Starts a browser sign-in. Open `url` in `ASWebAuthenticationSession` and pass the callback
@@ -516,6 +572,40 @@ impl TrackingManager {
             .map_err(|_| VelvetError::Auth("stored credentials are damaged, sign in again".into()))
     }
 
+    /// Marks an account as signed out (expired / revoked / missing credentials) with the reason.
+    fn flag_reauth(&self, account_id: i64, reason: &str) {
+        let _ = self.db.set_needs_reauth(account_id, true);
+        let _ = self.db.set_account_error(account_id, Some(reason));
+    }
+
+    /// Renews tokens that are about to expire and flags accounts whose session is already dead,
+    /// so the user hears about it before a sync fails. Returns how many tokens were renewed.
+    pub async fn refresh_sessions(&self) -> u32 {
+        let Ok(accounts) = self.db.accounts(None) else {
+            return 0;
+        };
+        let mut renewed = 0;
+        for acct in accounts.into_iter().filter(|a| !a.needs_reauth) {
+            let session = match self.load_session(acct.id) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.flag_reauth(acct.id, &e.to_string());
+                    continue;
+                }
+            };
+            if session.expires_at == 0 || session.expires_at - now_s() > SESSION_RENEW_AHEAD_S {
+                continue;
+            }
+            if session.refresh_token.is_none() && session.expires_at > now_s() {
+                continue; // still valid and cannot be renewed: nothing to do yet
+            }
+            if self.live_session(&acct, true).await.is_ok() {
+                renewed += 1;
+            }
+        }
+        renewed
+    }
+
     async fn live_session(&self, acct: &TrackerAccount, force: bool) -> Result<Session> {
         let mut session = self.load_session(acct.id)?;
         let expiring = session.expires_at > 0 && session.expires_at - now_s() < 60;
@@ -546,7 +636,7 @@ impl TrackingManager {
             }
             Err(e) => {
                 if matches!(e, VelvetError::Auth(_)) {
-                    let _ = self.db.set_needs_reauth(acct.id, true);
+                    self.flag_reauth(acct.id, &e.to_string());
                 }
                 Err(e)
             }
@@ -570,7 +660,7 @@ impl TrackingManager {
                 let session = self.live_session(&acct, true).await?;
                 match f(tracker, session).await {
                     Err(VelvetError::Auth(m)) => {
-                        let _ = self.db.set_needs_reauth(acct.id, true);
+                        self.flag_reauth(acct.id, &m);
                         Err(VelvetError::Auth(m))
                     }
                     other => other,

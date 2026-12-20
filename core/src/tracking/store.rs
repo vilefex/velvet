@@ -54,17 +54,18 @@ fn account_from_row(r: &Row<'_>) -> rusqlite::Result<TrackerAccount> {
         needs_reauth: r.get::<_, i64>(4)? != 0,
         auto_sync: r.get::<_, i64>(5)? != 0,
         created_at: r.get(6)?,
+        last_error: r.get(7)?,
     })
 }
 
-const ACCOUNT_COLS: &str = "id, service, user_id, username, needs_reauth, auto_sync, created_at";
+const ACCOUNT_COLS: &str = "id, service, user_id, username, needs_reauth, auto_sync, created_at, last_error";
 
 impl Database {
     pub fn upsert_account(&self, service: &str, user_id: &str, username: &str, now: i64) -> Result<i64> {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO tracker_account (service, user_id, username, created_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (service, user_id) DO UPDATE SET username = excluded.username, needs_reauth = 0",
+             ON CONFLICT (service, user_id) DO UPDATE SET username = excluded.username, needs_reauth = 0, last_error = NULL",
             params![service, user_id, username, now],
         )?;
         Ok(conn.query_row(
@@ -106,6 +107,15 @@ impl Database {
         self.lock().execute(
             "UPDATE tracker_account SET needs_reauth = ?2 WHERE id = ?1",
             params![id, value as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Why the account needs attention (`None` clears it).
+    pub fn set_account_error(&self, id: i64, error: Option<&str>) -> Result<()> {
+        self.lock().execute(
+            "UPDATE tracker_account SET last_error = ?2 WHERE id = ?1",
+            params![id, error],
         )?;
         Ok(())
     }

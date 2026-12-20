@@ -1,0 +1,73 @@
+import XCTest
+@testable import Velvet
+
+private final class MemorySecrets: SecretStore {
+    private var values: [String: String] = [:]
+    func get(key: String) -> String? { values[key] }
+    func set(key: String, value: String) -> Bool { values[key] = value; return true }
+    func remove(key: String) -> Bool { values[key] = nil; return true }
+}
+
+final class TrackingAndCoreTests: XCTestCase {
+    private func makeCore() throws -> VelvetCore {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let core = try VelvetCore(dataDir: dir.appendingPathComponent("data").path, cacheDir: dir.appendingPathComponent("cache").path)
+        core.setSecretStore(store: MemorySecrets())
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return core
+    }
+
+    func testEveryTrackerHasABrandAndALogo() throws {
+        let core = try makeCore()
+        let services = try core.trackerServices()
+        XCTAssertEqual(Set(services.map(\.id)), ["mangabaka", "myanimelist", "anilist", "kitsu", "mangaupdates", "shikimori", "bangumi", "hikka"])
+        for s in services {
+            let brand = TrackerBrand.brand(for: s.id)
+            XCTAssertTrue(TrackerBrand.all.contains { $0.id == s.id }, s.id)
+            XCTAssertEqual(brand.logo(side: 40).size, CGSize(width: 40, height: 40))
+        }
+    }
+
+    func testSignInNeedsNoUserSuppliedApplicationData() throws {
+        let core = try makeCore()
+        func service(_ id: String) throws -> TrackerInfo { try core.trackerServices().first { $0.id == id }! }
+        // services without an OAuth application work out of the box
+        XCTAssertTrue(try service("kitsu").available)
+        XCTAssertTrue(try service("mangaupdates").available)
+        XCTAssertFalse(try service("anilist").available)
+        XCTAssertThrowsError(try core.trackerBeginAuth(service: "anilist"))
+
+        let apps = ["mangabaka", "myanimelist", "anilist", "shikimori", "bangumi", "hikka"].map { TrackerApp(service: $0, clientId: "public-\($0)") }
+        core.configureTrackerApps(apps: apps, tokenBroker: "https://broker.example")
+        for s in try core.trackerServices() { XCTAssertTrue(s.available, s.id) }
+
+        let request = try core.trackerBeginAuth(service: "myanimelist")
+        XCTAssertEqual(request.callbackScheme, "velvet")
+        XCTAssertTrue(request.url.hasPrefix("https://myanimelist.net/"))
+        XCTAssertTrue(request.url.contains("client_id=public-myanimelist"))
+        XCTAssertTrue(request.url.contains("state=\(request.state)"))
+    }
+
+    func testCallbackWithWrongStateIsRejected() async throws {
+        let core = try makeCore()
+        core.configureTrackerApps(apps: [TrackerApp(service: "anilist", clientId: "17")], tokenBroker: "")
+        _ = try core.trackerBeginAuth(service: "anilist")
+        do {
+            _ = try await core.trackerCompleteAuth(service: "anilist", callbackUrl: "velvet://auth/anilist#access_token=abc&state=forged")
+            XCTFail("a forged callback must not sign in")
+        } catch {
+            XCTAssertTrue("\(error)".lowercased().contains("state"))
+        }
+        XCTAssertTrue(try core.trackerAccounts(service: nil).isEmpty)
+    }
+
+    func testDownloadsLibraryStartsEmptyAndMigrationsRunOnAFreshDatabase() throws {
+        let core = try makeCore()
+        XCTAssertTrue(try core.downloadsLibrary().isEmpty)
+        XCTAssertTrue(try core.mangaDownloads(mangaId: 42).isEmpty)
+        XCTAssertTrue(try core.downloadedChapters(mangaId: 42).isEmpty)
+        XCTAssertEqual(core.downloadsNetworkRestored(), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: core.downloadsDir()))
+    }
+}

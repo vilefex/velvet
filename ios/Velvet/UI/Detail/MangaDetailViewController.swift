@@ -5,11 +5,11 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
     private var manga: StoredManga?
     private var chapters: [StoredChapter] = []
     private var chaptersByID: [Int64: StoredChapter] = [:]
-    private var downloadStates: [Int64: DownloadState] = [:]
+    private var downloadItems: [Int64: DownloadItem] = [:]
     private var downloadTimer: Timer?
 
     private let tableView = UITableView(frame: .zero, style: .plain)
-    private var dataSource: UITableViewDiffableDataSource<Int, Int64>!
+    private var dataSource: ChapterDataSource!
     private let header = MangaHeaderView()
     private let readButton = UIButton(type: .system)
     private let refresh = UIRefreshControl()
@@ -30,12 +30,13 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
         tableView.delegate = self
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "chapter")
         tableView.refreshControl = refresh
+        tableView.allowsMultipleSelectionDuringEditing = true
         tableView.contentInset.bottom = 70
         tableView.verticalScrollIndicatorInsets.bottom = 70
         refresh.addTarget(self, action: #selector(refreshFromSource), for: .valueChanged)
         view.addSubview(tableView)
 
-        dataSource = UITableViewDiffableDataSource<Int, Int64>(tableView: tableView) { [weak self] tv, indexPath, id in
+        dataSource = ChapterDataSource(tableView: tableView) { [weak self] tv, indexPath, id in
             let cell = tv.dequeueReusableCell(withIdentifier: "chapter", for: indexPath)
             guard let ch = self?.chaptersByID[id] else { return cell }
             var config = UIListContentConfiguration.subtitleCell()
@@ -72,13 +73,14 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         reload()
-        downloadTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refreshDownloadStates() }
+        downloadTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshDownloadStates() }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         downloadTimer?.invalidate()
         downloadTimer = nil
+        if tableView.isEditing { setSelecting(false) }
     }
 
     override func viewDidLayoutSubviews() {
@@ -114,6 +116,7 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
 
     /// Bar buttons: tracking, downloads and (when a title has several) the translator picker.
     private func updateTranslatorMenu() {
+        if tableView.isEditing { return }
         var items: [UIBarButtonItem] = [
             UIBarButtonItem(image: UIImage(systemName: "arrow.triangle.2.circlepath"), style: .plain, target: self, action: #selector(openTracking)),
             UIBarButtonItem(title: "Download", image: UIImage(systemName: "arrow.down.circle"), primaryAction: nil, menu: downloadMenu()),
@@ -160,7 +163,7 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
     }
 
     private func updateReadButton() {
-        readButton.isHidden = chapters.isEmpty
+        readButton.isHidden = chapters.isEmpty || tableView.isEditing
         guard let ch = resumeChapter() else { return }
         let started = chapters.contains { $0.read || $0.lastPageRead > 0 }
         readButton.setTitle(started ? "Continue · \(ch.name)" : "Start reading", for: .normal)
@@ -205,10 +208,17 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
     // MARK: Table delegate
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        if tableView.isEditing { updateSelectionBar(); return }
         tableView.deselectRow(at: indexPath, animated: true)
         guard let id = dataSource.itemIdentifier(for: indexPath) else { return }
         presentReader(mangaID: mangaID, chapterID: id)
     }
+
+    func tableView(_ tableView: UITableView, didDeselectRowAt indexPath: IndexPath) {
+        if tableView.isEditing { updateSelectionBar() }
+    }
+
+    func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle { .none }
 
     func tableView(_ tableView: UITableView, leadingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
         guard let id = dataSource.itemIdentifier(for: indexPath), let ch = chaptersByID[id] else { return nil }
@@ -374,44 +384,48 @@ final class MangaHeaderView: UIView {
 
 // MARK: - Offline downloads
 
+/// Chapter rows can be put into selection mode (multi-select download / delete).
+final class ChapterDataSource: UITableViewDiffableDataSource<Int, Int64> {
+    override func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool { true }
+}
+
 extension MangaDetailViewController {
     fileprivate func loadDownloadStates() {
-        let all = (try? core.downloads()) ?? []
-        downloadStates = Dictionary(all.filter { $0.mangaId == mangaID }.map { ($0.chapterId, $0.state) }, uniquingKeysWith: { $1 })
+        let list = (try? core.mangaDownloads(mangaId: mangaID)) ?? []
+        downloadItems = Dictionary(list.map { ($0.chapterId, $0) }, uniquingKeysWith: { $1 })
     }
 
-    /// Keeps the chapter icons in step with the queue while downloads run.
-    fileprivate func refreshDownloadStates() {
-        let before = downloadStates
+    private func downloadSignature(_ items: [Int64: DownloadItem]) -> [Int64: String] {
+        items.mapValues { "\($0.state)|\($0.pagesDone)|\($0.pagesTotal)" }
+    }
+
+    /// Keeps the chapter controls in step with the queue while downloads run.
+    @objc fileprivate func refreshDownloadStates() {
+        let before = downloadSignature(downloadItems)
         loadDownloadStates()
-        guard before != downloadStates else { return }
+        guard before != downloadSignature(downloadItems) else { return }
         var snap = dataSource.snapshot()
         snap.reconfigureItems(snap.itemIdentifiers)
         dataSource.apply(snap, animatingDifferences: false)
     }
 
+    /// The per-chapter download control (plus the bookmark mark, when set).
     fileprivate func accessory(for ch: StoredChapter) -> UIView? {
-        var icons: [UIImageView] = []
-        if let state = downloadStates[ch.id] {
-            let name: String
-            switch state {
-            case .completed: name = "arrow.down.circle.fill"
-            case .downloading: name = "arrow.down.circle.dotted"
-            case .queued: name = "clock"
-            case .paused: name = "pause.circle"
-            case .failed: name = "exclamationmark.circle"
-            }
-            let icon = UIImageView(image: UIImage(systemName: name))
-            icon.tintColor = state == .failed ? .systemRed : (state == .completed ? .systemGreen : .secondaryLabel)
-            icons.append(icon)
+        if tableView.isEditing { return nil }
+        let id = ch.id
+        let button = ChapterDownloadButton()
+        button.configure(item: downloadItems[id]) { [weak self] action in
+            do { try action.perform(chapterID: id) } catch { self?.showError(error) }
+            self?.refreshDownloadStates()
         }
-        if ch.bookmark { icons.append(UIImageView(image: UIImage(systemName: "bookmark.fill"))) }
-        guard !icons.isEmpty else { return nil }
-        let stack = UIStackView(arrangedSubviews: icons)
-        stack.spacing = 8
-        stack.frame = CGRect(x: 0, y: 0, width: 22 * icons.count + 8 * (icons.count - 1), height: 22)
-        stack.distribution = .fillEqually
-        icons.forEach { $0.contentMode = .scaleAspectFit }
+        guard ch.bookmark else { return button }
+        let mark = UIImageView(image: UIImage(systemName: "bookmark.fill"))
+        mark.tintColor = .systemOrange
+        mark.contentMode = .scaleAspectFit
+        let stack = UIStackView(arrangedSubviews: [mark, button])
+        stack.spacing = 2
+        stack.alignment = .center
+        stack.frame = CGRect(x: 0, y: 0, width: 20 + 2 + 36, height: 36)
         return stack
     }
 
@@ -426,10 +440,11 @@ extension MangaDetailViewController {
             self.refreshDownloadStates()
         }
         return UIMenu(title: "Download", children: [
+            UIAction(title: "Select chapters…", image: UIImage(systemName: "checkmark.circle")) { [weak self] _ in self?.setSelecting(true) },
             UIAction(title: "Next 5 unread", image: UIImage(systemName: "5.circle")) { _ in enqueue(unread().prefix(5).map { $0.id }) },
             UIAction(title: "Next 10 unread", image: UIImage(systemName: "10.circle")) { _ in enqueue(unread().prefix(10).map { $0.id }) },
             UIAction(title: "All unread", image: UIImage(systemName: "arrow.down.circle")) { _ in enqueue(unread().map { $0.id }) },
-            UIAction(title: "All chapters", image: UIImage(systemName: "arrow.down.circle.fill")) { [weak self] _ in enqueue((self?.chapters ?? []).map { $0.id }) },
+            UIAction(title: "All chapters", image: UIImage(systemName: "arrow.down.circle.fill")) { [weak self] _ in enqueue((self?.chapters ?? []).reversed().map { $0.id }) },
             UIAction(title: "Delete downloads", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
                 guard let self else { return }
                 do { try core.downloadsDeleteManga(mangaId: self.mangaID) } catch { self.showError(error) }
@@ -438,9 +453,86 @@ extension MangaDetailViewController {
         ])
     }
 
+    // MARK: Selection mode
+
+    fileprivate func setSelecting(_ on: Bool) {
+        guard on != tableView.isEditing else { return }
+        tableView.setEditing(on, animated: true)
+        readButton.isHidden = on || chapters.isEmpty
+        navigationController?.setToolbarHidden(!on, animated: true)
+        if on {
+            navigationItem.rightBarButtonItems = [UIBarButtonItem(title: "Done", style: .done, target: self, action: #selector(finishSelecting))]
+            updateSelectionBar()
+        } else {
+            toolbarItems = nil
+            title = manga?.info.title
+            updateTranslatorMenu()
+        }
+        var snap = dataSource.snapshot()
+        snap.reconfigureItems(snap.itemIdentifiers)
+        dataSource.apply(snap, animatingDifferences: false)
+    }
+
+    @objc fileprivate func finishSelecting() { setSelecting(false) }
+
+    fileprivate func selectedChapterIDs() -> [Int64] {
+        // oldest first, so a batch downloads in reading order
+        let selected = Set((tableView.indexPathsForSelectedRows ?? []).compactMap { dataSource.itemIdentifier(for: $0) })
+        return chapters.reversed().map { $0.id }.filter { selected.contains($0) }
+    }
+
+    fileprivate func updateSelectionBar() {
+        let ids = selectedChapterIDs()
+        let all = UIBarButtonItem(title: ids.count == chapters.count ? "Deselect all" : "Select all", style: .plain,
+                                  target: self, action: #selector(toggleSelectAll))
+        let download = UIBarButtonItem(title: ids.isEmpty ? "Download" : "Download (\(ids.count))", style: .done,
+                                       target: self, action: #selector(downloadSelected))
+        download.isEnabled = !ids.isEmpty
+        let remove = UIBarButtonItem(title: "Remove", style: .plain, target: self, action: #selector(removeSelected))
+        remove.tintColor = .systemRed
+        remove.isEnabled = ids.contains { downloadItems[$0] != nil }
+        let flex = UIBarButtonItem.flexibleSpace()
+        toolbarItems = [all, flex, download, flex, remove]
+        title = ids.isEmpty ? manga?.info.title : "\(ids.count) selected"
+    }
+
+    @objc fileprivate func toggleSelectAll() {
+        let everything = selectedChapterIDs().count == chapters.count
+        for row in 0..<chapters.count {
+            let path = IndexPath(row: row, section: 0)
+            if everything { tableView.deselectRow(at: path, animated: false) }
+            else { tableView.selectRow(at: path, animated: false, scrollPosition: .none) }
+        }
+        updateSelectionBar()
+    }
+
+    @objc fileprivate func downloadSelected() {
+        let ids = selectedChapterIDs()
+        guard !ids.isEmpty else { return }
+        do { _ = try core.downloadChapters(chapterIds: ids) } catch { showError(error) }
+        setSelecting(false)
+        refreshDownloadStates()
+    }
+
+    @objc fileprivate func removeSelected() {
+        let ids = selectedChapterIDs().filter { downloadItems[$0] != nil }
+        guard !ids.isEmpty else { return }
+        let alert = UIAlertController(title: "Remove \(ids.count) download\(ids.count == 1 ? "" : "s")?",
+                                      message: "Offline copies and queued downloads of the selected chapters are removed.",
+                                      preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(title: "Remove", style: .destructive) { [weak self] _ in
+            for id in ids { try? core.downloadDelete(chapterId: id) }
+            self?.setSelecting(false)
+            self?.refreshDownloadStates()
+        })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.popoverPresentationController?.barButtonItem = toolbarItems?.last
+        present(alert, animated: true)
+    }
+
     func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
-        guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
-        let state = downloadStates[id]
+        guard !tableView.isEditing, let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        let state = downloadItems[id]?.state
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
             var actions: [UIMenuElement] = []
             switch state {

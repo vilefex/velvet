@@ -114,7 +114,9 @@ async fn myanimelist_pkce_import_push_and_token_refresh() {
     let manga = manga_with_chapters(&fx.db, 20);
 
     // Without an app client ID sign-in is refused with an explanation.
-    assert!(matches!(fx.mgr.begin_auth("myanimelist"), Err(VelvetError::Auth(m)) if m.contains("client ID")));
+    assert!(
+        matches!(fx.mgr.begin_auth("myanimelist"), Err(VelvetError::Auth(m)) if m.contains("registered MyAnimeList application"))
+    );
     fx.mgr.set_client("myanimelist", "cid", "").unwrap();
 
     let req = fx.mgr.begin_auth("myanimelist").unwrap();
@@ -441,7 +443,7 @@ async fn mangabaka_wire_format() {
     let t = services::MangaBaka::new(fx.http.clone(), &fx.ep);
     let cfg = ClientConfig {
         client_id: "c".into(),
-        client_secret: String::new(),
+        ..Default::default()
     };
     let url = t.authorize_url(&cfg, "velvet://auth/mangabaka", "st", "ver").unwrap();
     assert_eq!(query_param(&url, "code_challenge"), util::pkce_s256("ver"));
@@ -556,6 +558,7 @@ async fn mangaupdates_shikimori_bangumi_hikka_wire_format() {
     let cfg = ClientConfig {
         client_id: "c".into(),
         client_secret: "sec".into(),
+        ..Default::default()
     };
     let ses = shiki
         .login(
@@ -698,4 +701,176 @@ async fn auto_link_matches_titles_exactly_and_imports() {
     assert_eq!((summary.linked, summary.unmatched, summary.failed), (1, 1, 0));
     assert_eq!(fx.db.entries_for_manga(manga).unwrap()[0].remote_id, "2");
     assert_eq!(fx.db.read_progress(manga).unwrap(), 3.0);
+}
+
+// ------------------------------------------------------------ zero-setup sign-in
+
+fn app(service: &str, id: &str) -> TrackerApp {
+    TrackerApp {
+        service: service.into(),
+        client_id: id.into(),
+    }
+}
+
+#[tokio::test]
+async fn services_are_available_when_the_build_registered_its_applications() {
+    let server = serve(|_| MockResponse::status(500, "unused")).await;
+    let fx = fixture(&server);
+    let find = |fx: &Fixture, id: &str| fx.mgr.services().unwrap().into_iter().find(|s| s.id == id).unwrap();
+
+    // a build without registered applications: only the services that need none can connect
+    assert!(find(&fx, "kitsu").available);
+    assert!(find(&fx, "mangaupdates").available);
+    let mal = find(&fx, "myanimelist");
+    assert!(!mal.available);
+    assert!(mal.unavailable_reason.unwrap().contains("MyAnimeList"));
+    assert!(matches!(fx.mgr.begin_auth("myanimelist"), Err(VelvetError::Auth(_))));
+
+    // public client IDs from the build are enough for PKCE / implicit services; the user types nothing
+    fx.mgr.configure_apps(
+        vec![
+            app("myanimelist", "mal-id"),
+            app("anilist", "17"),
+            app("mangabaka", "mb"),
+        ],
+        "",
+    );
+    assert!(find(&fx, "myanimelist").available);
+    let req = fx.mgr.begin_auth("anilist").unwrap();
+    assert_eq!(req.callback_scheme, "velvet");
+    assert!(req.url.contains("client_id=17"), "{}", req.url);
+
+    // services whose token endpoint needs a secret additionally need the broker
+    assert!(!find(&fx, "shikimori").available);
+    fx.mgr.configure_apps(
+        vec![app("shikimori", "sh"), app("bangumi", "bg"), app("hikka", "hk")],
+        "https://broker.example/",
+    );
+    for id in ["shikimori", "bangumi", "hikka"] {
+        assert!(find(&fx, id).available, "{id}");
+    }
+    let cfg = fx.mgr.client("shikimori").unwrap();
+    assert_eq!((cfg.client_id.as_str(), cfg.client_secret.as_str()), ("sh", ""));
+    assert_eq!(cfg.token_proxy, "https://broker.example");
+    // the broker is only used where a secret is required
+    assert!(fx.mgr.client("myanimelist").unwrap().token_proxy.is_empty());
+}
+
+#[tokio::test]
+async fn secret_services_exchange_codes_through_the_token_broker() {
+    let server = serve(|r| {
+        let path = r.path.split('?').next().unwrap();
+        match (r.method.as_str(), path) {
+            ("POST", "/broker/shikimori/token") => {
+                assert!(
+                    !r.body.contains("client_secret"),
+                    "the app must not send a secret: {}",
+                    r.body
+                );
+                assert!(
+                    r.body.contains("client_id=sh") && r.body.contains("code=abc"),
+                    "{}",
+                    r.body
+                );
+                MockResponse::json(json!({"access_token": "s1", "refresh_token": "sr", "expires_in": 86400}))
+            }
+            ("POST", "/broker/bangumi/token") => {
+                assert!(!r.body.contains("client_secret"), "{}", r.body);
+                MockResponse::json(json!({"access_token": "b1", "refresh_token": "br", "expires_in": 86400}))
+            }
+            ("POST", "/broker/hikka/token") => {
+                assert!(!r.body.contains("client_secret"), "{}", r.body);
+                assert!(r.body.contains("request_reference"), "{}", r.body);
+                MockResponse::json(json!({"secret": "hs", "expiration": 4102444800i64}))
+            }
+            ("GET", "/shikimori/api/users/whoami") => MockResponse::json(json!({"id": 3, "nickname": "shiki"})),
+            ("GET", "/bangumi-api/v0/me") => MockResponse::json(json!({"id": 5, "nickname": "bgm"})),
+            ("GET", "/hikka-api/user/me") => MockResponse::json(json!({"reference": "ref", "username": "hik"})),
+            _ => MockResponse::status(500, "unexpected"),
+        }
+    })
+    .await;
+    let fx = fixture(&server);
+    fx.mgr.configure_apps(
+        vec![app("shikimori", "sh"), app("bangumi", "bg"), app("hikka", "hk")],
+        &format!("{}/broker", server.base),
+    );
+
+    // Shikimori: begin → callback with the matching state → account stored
+    let req = fx.mgr.begin_auth("shikimori").unwrap();
+    let cb = format!("velvet://auth/shikimori?code=abc&state={}", req.state);
+    let account = fx.mgr.complete_auth("shikimori", &cb).await.unwrap();
+    assert_eq!((account.username.as_str(), account.needs_reauth), ("shiki", false));
+    // a forged callback (wrong state) is rejected and a callback cannot be replayed
+    assert!(fx.mgr.complete_auth("shikimori", &cb).await.is_err());
+    let req = fx.mgr.begin_auth("shikimori").unwrap();
+    let forged = "velvet://auth/shikimori?code=abc&state=evil".to_string();
+    assert!(matches!(
+        fx.mgr.complete_auth("shikimori", &forged).await,
+        Err(VelvetError::Auth(_))
+    ));
+    drop(req);
+
+    let req = fx.mgr.begin_auth("bangumi").unwrap();
+    let cb = format!("velvet://auth/bangumi?code=zzz&state={}", req.state);
+    assert_eq!(fx.mgr.complete_auth("bangumi", &cb).await.unwrap().username, "bgm");
+
+    let req = fx.mgr.begin_auth("hikka").unwrap();
+    let cb = format!("velvet://auth/hikka?reference=r1&state={}", req.state);
+    assert_eq!(fx.mgr.complete_auth("hikka", &cb).await.unwrap().username, "hik");
+    // the secret never reached the app or the keychain-backed vault
+    assert!(fx.vault.get("tracker.client.shikimori").unwrap().is_none());
+    assert_eq!(server.count("/broker/"), 3);
+}
+
+#[tokio::test]
+async fn sessions_are_renewed_ahead_of_expiry_and_dead_ones_are_flagged() {
+    let server = serve(|r| {
+        let path = r.path.split('?').next().unwrap();
+        match (r.method.as_str(), path) {
+            ("POST", "/mal/v1/oauth2/token") if r.body.contains("refresh_token=good") => {
+                MockResponse::json(json!({"access_token": "fresh", "refresh_token": "good2", "expires_in": 2_592_000}))
+            }
+            ("POST", "/mal/v1/oauth2/token") => MockResponse::status(400, r#"{"error":"invalid_grant"}"#),
+            _ => MockResponse::status(500, "unexpected"),
+        }
+    })
+    .await;
+    let fx = fixture(&server);
+    fx.mgr.set_client("myanimelist", "cid", "").unwrap();
+    let put = |user: &str, refresh: &str, expires_at: i64| {
+        let id = fx.db.upsert_account("myanimelist", user, user, 1).unwrap();
+        let s = Session {
+            access_token: "old".into(),
+            refresh_token: Some(refresh.into()),
+            expires_at,
+            user_id: user.into(),
+            username: user.into(),
+        };
+        fx.vault
+            .put(&format!("tracker.account.{id}"), &serde_json::to_string(&s).unwrap())
+            .unwrap();
+        id
+    };
+    let soon = util::now_s() + 3600;
+    let healthy = put("healthy", "good", soon);
+    let revoked = put("revoked", "bad", soon);
+    let far = put("far", "good", util::now_s() + 90 * 24 * 3600);
+
+    assert_eq!(fx.mgr.refresh_sessions().await, 1);
+    let accounts = fx.db.accounts(None).unwrap();
+    let get = |id: i64| accounts.iter().find(|a| a.id == id).unwrap();
+    assert!(!get(healthy).needs_reauth && get(healthy).last_error.is_none());
+    assert!(get(revoked).needs_reauth);
+    assert!(get(revoked).last_error.as_deref().unwrap_or("").contains("rejected"));
+    assert!(!get(far).needs_reauth);
+    assert_eq!(server.count("/mal/v1/oauth2/token"), 2); // the far-away token was left alone
+    let renewed: Session =
+        serde_json::from_str(&fx.vault.get(&format!("tracker.account.{healthy}")).unwrap().unwrap()).unwrap();
+    assert_eq!(renewed.access_token, "fresh");
+
+    // signing in again clears the flag and the reason
+    fx.db.upsert_account("myanimelist", "revoked", "revoked", 2).unwrap();
+    let again = fx.db.account(revoked).unwrap();
+    assert!(!again.needs_reauth && again.last_error.is_none());
 }

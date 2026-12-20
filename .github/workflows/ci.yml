@@ -33,6 +33,20 @@ jobs:
           grep -q "func createBackup" build/bindings/velvet_core.swift
           grep -q "func searchFiltered" build/bindings/velvet_core.swift
           grep -q "func cancelLibraryUpdate" build/bindings/velvet_core.swift
+          grep -q "func configureTrackerApps" build/bindings/velvet_core.swift
+          grep -q "func downloadsLibrary" build/bindings/velvet_core.swift
+          grep -q "func mangaDownloads" build/bindings/velvet_core.swift
+          grep -q "func downloadedChapters" build/bindings/velvet_core.swift
+
+  token-broker:
+    name: Token broker tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node --test server/token-broker
 
   ios:
     name: iOS build (XCFramework, simulator app, unsigned IPA)
@@ -87,17 +101,15 @@ jobs:
 
       - name: Build for iOS Simulator
         env:
-          # OAuth applications of the tracking services (optional; users can also enter their own in the app)
+          # Public client IDs of Velvet's OAuth applications and the token broker URL (docs/TRACKER_APPS.md).
+          # No client secrets here: they live only on the token broker.
           MANGABAKA_CLIENT_ID: ${{ secrets.MANGABAKA_CLIENT_ID }}
           MAL_CLIENT_ID: ${{ secrets.MAL_CLIENT_ID }}
-          MAL_CLIENT_SECRET: ${{ secrets.MAL_CLIENT_SECRET }}
           ANILIST_CLIENT_ID: ${{ secrets.ANILIST_CLIENT_ID }}
           SHIKIMORI_CLIENT_ID: ${{ secrets.SHIKIMORI_CLIENT_ID }}
-          SHIKIMORI_CLIENT_SECRET: ${{ secrets.SHIKIMORI_CLIENT_SECRET }}
           BANGUMI_CLIENT_ID: ${{ secrets.BANGUMI_CLIENT_ID }}
-          BANGUMI_CLIENT_SECRET: ${{ secrets.BANGUMI_CLIENT_SECRET }}
           HIKKA_CLIENT_REFERENCE: ${{ secrets.HIKKA_CLIENT_REFERENCE }}
-          HIKKA_CLIENT_SECRET: ${{ secrets.HIKKA_CLIENT_SECRET }}
+          VELVET_TOKEN_BROKER_URL: ${{ secrets.VELVET_TOKEN_BROKER_URL }}
         run: |
           set -o pipefail
           xcodebuild build \
@@ -108,7 +120,28 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
+            MANGABAKA_CLIENT_ID="$MANGABAKA_CLIENT_ID" \
+            MAL_CLIENT_ID="$MAL_CLIENT_ID" \
+            ANILIST_CLIENT_ID="$ANILIST_CLIENT_ID" \
+            SHIKIMORI_CLIENT_ID="$SHIKIMORI_CLIENT_ID" \
+            BANGUMI_CLIENT_ID="$BANGUMI_CLIENT_ID" \
+            HIKKA_CLIENT_REFERENCE="$HIKKA_CLIENT_REFERENCE" \
+            VELVET_TOKEN_BROKER_URL="$VELVET_TOKEN_BROKER_URL" \
             | tee build/xcodebuild-sim.log | tail -n 30
+        shell: bash
+
+      - name: Swift unit tests (simulator)
+        run: |
+          set -o pipefail
+          udid=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for r in d.values() for x in r if x['name'].startswith('iPhone')))")
+          xcodebuild test \
+            -project ios/Velvet.xcodeproj \
+            -scheme Velvet \
+            -sdk iphonesimulator \
+            -destination "id=$udid" \
+            -derivedDataPath build/DerivedDataTests \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee build/xcodebuild-test.log | tail -n 30
         shell: bash
 
       - name: Package simulator app

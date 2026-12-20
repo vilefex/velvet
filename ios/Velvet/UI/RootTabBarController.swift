@@ -6,8 +6,8 @@ final class RootTabBarController: UITabBarController {
         viewControllers = [
             nav(LibraryViewController(), "Library", "books.vertical"),
             nav(UpdatesViewController(), "Updates", "clock.badge"),
-            nav(HistoryViewController(), "History", "clock.arrow.circlepath"),
             nav(BrowseViewController(), "Browse", "safari"),
+            nav(DownloadsViewController(), "Downloads", "arrow.down.circle"),
             nav(MoreViewController(), "More", "ellipsis")
         ]
     }

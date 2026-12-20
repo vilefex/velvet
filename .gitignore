@@ -7,6 +7,7 @@
 /ios/Generated
 /ios/Velvet.xcodeproj
 /ios/Velvet/Info.plist
+/ios/Config/TrackerApps.local.xcconfig
 
 # Xcode / macOS
 xcuserdata/

@@ -1,0 +1,19 @@
+// Public identifiers of the OAuth applications that are registered for Velvet on each tracker
+// (see docs/TRACKER_APPS.md). They are public by design and are compiled into Info.plist; users
+// never enter them. Client SECRETS do not belong here: the services that need one (Shikimori,
+// Bangumi, Hikka) are reached through the token broker in server/token-broker.
+//
+// Put your values into TrackerApps.local.xcconfig (git-ignored) or pass them from CI, e.g.
+//   MAL_CLIENT_ID = 0123456789abcdef
+MANGABAKA_CLIENT_ID =
+MAL_CLIENT_ID =
+ANILIST_CLIENT_ID =
+SHIKIMORI_CLIENT_ID =
+BANGUMI_CLIENT_ID =
+HIKKA_CLIENT_REFERENCE =
+
+// Base URL of the deployed token broker. "//" starts a comment in an xcconfig file, so write the
+// scheme as  https:/$()/broker.example.com
+VELVET_TOKEN_BROKER_URL =
+
+#include? "TrackerApps.local.xcconfig"

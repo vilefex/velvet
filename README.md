@@ -24,7 +24,8 @@ uniffi-bindgen/  tiny binary that runs the UniFFI generator
 ios/             Swift app (XcodeGen spec in ios/project.yml)
 scripts/         build-ios.sh (XCFramework + bindings), package-ipa.sh
 examples/        sample extensions and a repository index
-docs/            ARCHITECTURE.md, EXTENSIONS.md
+server/          token-broker: keeps tracker client secrets off the device (docs/TRACKER_APPS.md)
+docs/            ARCHITECTURE.md, EXTENSIONS.md, FEATURES.md, TRACKER_APPS.md
 .github/         CI: Rust checks + iOS artifacts
 ```
 
@@ -66,8 +67,9 @@ MangaBuff, COM-X, Remanga, MangaPoisk, ReadManga (ru). See [docs/SOURCES.md](doc
 
 Implemented: library with categories, chapter sync, read progress, history,
 updates, reader (paged/webtoon), extensions (3 kinds), image cache, **tracking services**
-(MangaBaka, MyAnimeList, AniList, Kitsu, MangaUpdates, Shikimori, Bangumi, Hikka), **backups**,
-**offline downloads**, **extension-provided Browse filters** and **background library updates**
+(MangaBaka, MyAnimeList, AniList, Kitsu, MangaUpdates, Shikimori, Bangumi, Hikka - connect with one tap through the
+service's own login page), **backups**, **offline downloads** (per-chapter download buttons, a Downloads library of
+titles that opens in the regular reader, fully offline), **extension-provided Browse filters** and **background library updates**
 (BGTaskScheduler). See [docs/FEATURES.md](docs/FEATURES.md).
 
 ## License

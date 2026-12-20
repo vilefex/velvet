@@ -36,15 +36,15 @@ pub use models::*;
 use backup::{BackupFile, BackupInfo, RestoreMode, RestoreSummary};
 use cache::ImageCache;
 use db::Database;
-use downloads::{DownloadItem, DownloadManager, DownloadStorage};
+use downloads::{DownloadItem, DownloadManager, DownloadStorage, DownloadedManga};
 use filters::{Filter, FilterSelection};
 use net::HttpClient;
 use secrets::{SecretStore, Vault};
 use settings::{Settings, ADULT_KEY};
 use source::extensions::ExtensionManager;
 use tracking::{
-    AuthRequest, AutoLinkSummary, SyncReport, TrackEntry, TrackSearchResult, TrackUpdate, TrackerAccount, TrackerInfo,
-    TrackingManager,
+    AuthRequest, AutoLinkSummary, SyncReport, TrackEntry, TrackSearchResult, TrackUpdate, TrackerAccount, TrackerApp,
+    TrackerInfo, TrackingManager,
 };
 
 uniffi::setup_scaffolding!();
@@ -349,9 +349,10 @@ impl VelvetCore {
         self.tracking.services()
     }
 
-    /// Stores the OAuth application credentials of a service (in the secret store).
-    pub fn tracker_set_client(&self, service: String, client_id: String, client_secret: String) -> Result<()> {
-        self.tracking.set_client(&service, &client_id, &client_secret)
+    /// Hands the core the OAuth applications Velvet is published with: public client IDs and the
+    /// token broker URL (empty when the build has none). Call it at launch; the user never enters these.
+    pub fn configure_tracker_apps(&self, apps: Vec<TrackerApp>, token_broker: String) {
+        self.tracking.configure_apps(apps, &token_broker);
     }
 
     pub fn tracker_begin_auth(&self, service: String) -> Result<AuthRequest> {
@@ -387,6 +388,27 @@ impl VelvetCore {
 
     pub fn downloads(&self) -> Result<Vec<DownloadItem>> {
         self.downloads.list()
+    }
+
+    /// The Downloads library: one entry per title with offline chapters or downloads in progress.
+    pub fn downloads_library(&self) -> Result<Vec<DownloadedManga>> {
+        self.downloads.library()
+    }
+
+    /// Every download of one title (any state) in chapter-list order.
+    pub fn manga_downloads(&self, manga_id: i64) -> Result<Vec<DownloadItem>> {
+        self.downloads.manga_downloads(manga_id)
+    }
+
+    /// The completely downloaded chapters of a title, ready for the reader (chapter-list order,
+    /// independent of the chosen translator).
+    pub fn downloaded_chapters(&self, manga_id: i64) -> Result<Vec<StoredChapter>> {
+        self.db.downloaded_chapters(manga_id)
+    }
+
+    /// Call when the network returns: downloads that failed only for lack of a connection restart.
+    pub fn downloads_network_restored(&self) -> u32 {
+        self.downloads.retry_offline_failures().unwrap_or(0)
     }
 
     /// Continues the queue (call at launch and when the network returns).
@@ -666,6 +688,11 @@ impl VelvetCore {
     /// Delivers updates that could not be sent earlier; returns how many succeeded.
     pub async fn track_sync_pending(&self) -> u32 {
         self.tracking.sync_pending().await
+    }
+
+    /// Renews tokens that are about to expire and flags dead sessions (call at launch).
+    pub async fn track_refresh_sessions(&self) -> u32 {
+        self.tracking.refresh_sessions().await
     }
 
     pub async fn track_auto_link(&self, account_id: i64) -> Result<AutoLinkSummary> {

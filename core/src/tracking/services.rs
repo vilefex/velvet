@@ -136,6 +136,26 @@ async fn token_request(http: &HttpClient, url: &str, pairs: &[(&str, &str)]) -> 
     }
 }
 
+/// Token request of a service whose token endpoint needs the application's client secret.
+///
+/// The secret is never part of the app. Without a configured `token_proxy` the request goes to
+/// the service as is (a client configured by hand, tests); with one it goes to Velvet's token
+/// broker (`server/token-broker`), which adds the secret server-side and relays the answer.
+async fn token_request_cfg(
+    http: &HttpClient,
+    cfg: &ClientConfig,
+    service: &str,
+    url: &str,
+    pairs: &[(&str, &str)],
+) -> Result<Value> {
+    if cfg.token_proxy.is_empty() {
+        return token_request(http, url, pairs).await;
+    }
+    let proxied = format!("{}/{service}/token", cfg.token_proxy.trim_end_matches('/'));
+    let pairs: Vec<(&str, &str)> = pairs.iter().copied().filter(|(k, _)| *k != "client_secret").collect();
+    token_request(http, &proxied, &pairs).await
+}
+
 /// Session from a standard OAuth token response (`expires_in` seconds or absolute `expires_at`).
 fn oauth_session(v: &Value) -> Result<Session> {
     let access =
@@ -847,6 +867,7 @@ impl Tracker for Kitsu {
         Some(ClientConfig {
             client_id: "dd031b32d2f56c990b1425efe6c42ad847e7fe3ab46bf1299f05ecd856bdb7dd".into(),
             client_secret: "54d7307928f63414defd96399fc31ba847961ceaecef3a5fd93144e960c0e151".into(),
+            ..Default::default()
         })
     }
     async fn login(&self, cfg: &ClientConfig, input: &LoginInput) -> Result<Session> {
@@ -1260,8 +1281,10 @@ impl Tracker for Shikimori {
             .code
             .clone()
             .ok_or_else(|| VelvetError::Auth("no authorization code".into()))?;
-        let v = token_request(
+        let v = token_request_cfg(
             &self.http,
+            cfg,
+            "shikimori",
             &format!("{}/oauth/token", self.site),
             &[
                 ("grant_type", "authorization_code"),
@@ -1291,8 +1314,10 @@ impl Tracker for Shikimori {
             .refresh_token
             .clone()
             .ok_or_else(|| VelvetError::Auth("no refresh token".into()))?;
-        let v = token_request(
+        let v = token_request_cfg(
             &self.http,
+            cfg,
+            "shikimori",
             &format!("{}/oauth/token", self.site),
             &[
                 ("grant_type", "refresh_token"),
@@ -1463,8 +1488,10 @@ impl Tracker for Bangumi {
             .code
             .clone()
             .ok_or_else(|| VelvetError::Auth("no authorization code".into()))?;
-        let v = token_request(
+        let v = token_request_cfg(
             &self.http,
+            cfg,
+            "bangumi",
             &format!("{}/oauth/access_token", self.site),
             &[
                 ("grant_type", "authorization_code"),
@@ -1499,8 +1526,10 @@ impl Tracker for Bangumi {
             .clone()
             .ok_or_else(|| VelvetError::Auth("no refresh token".into()))?;
         let redirect = super::redirect_uri("bangumi");
-        let v = token_request(
+        let v = token_request_cfg(
             &self.http,
+            cfg,
+            "bangumi",
             &format!("{}/oauth/access_token", self.site),
             &[
                 ("grant_type", "refresh_token"),
@@ -1663,12 +1692,24 @@ impl Tracker for Hikka {
             .reference
             .clone()
             .ok_or_else(|| VelvetError::Auth("the callback carries no reference".into()))?;
+        // With a token broker the client secret is added server-side and never ships in the app.
+        let (url, body) = if cfg.token_proxy.is_empty() {
+            (
+                format!("{}/auth/token", self.api),
+                json!({ "request_reference": reference, "client_secret": cfg.client_secret }),
+            )
+        } else {
+            (
+                format!("{}/hikka/token", cfg.token_proxy.trim_end_matches('/')),
+                json!({ "request_reference": reference }),
+            )
+        };
         let reply = send_raw(
             &self.http,
             "POST",
-            &format!("{}/auth/token", self.api),
+            &url,
             &[("Content-Type", "application/json".into())],
-            Some(json!({ "request_reference": reference, "client_secret": cfg.client_secret }).to_string()),
+            Some(body.to_string()),
         )
         .await?;
         if matches!(reply.status, 400 | 401 | 403 | 404) {

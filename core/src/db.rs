@@ -133,6 +133,14 @@ const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL DEFAULT 0
     );
     "#,
+    // v6: download library (when a chapter finished, for "recently downloaded" ordering) and the
+    // reason a tracker account needs attention. Existing rows keep their data; finished downloads
+    // get their last update time as completion time.
+    r#"
+    ALTER TABLE download ADD COLUMN completed_at INTEGER NOT NULL DEFAULT 0;
+    UPDATE download SET completed_at = updated_at WHERE state = 4;
+    ALTER TABLE tracker_account ADD COLUMN last_error TEXT;
+    "#,
 ];
 
 /// Number of migrations, i.e. the `PRAGMA user_version` of an up-to-date database.
@@ -363,7 +371,17 @@ impl Database {
                 rows
             };
             for (id, url) in known {
-                if !urls.contains(url.as_str()) {
+                // A chapter that vanished upstream but is stored on this device stays: deleting the
+                // row would cascade into the download and destroy the offline copy.
+                let downloaded: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM download WHERE chapter_id = ?1 AND state = 4",
+                        params![id],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !urls.contains(url.as_str()) && !downloaded {
                     tx.execute("DELETE FROM chapter WHERE id = ?1", params![id])?;
                 }
             }
@@ -378,6 +396,22 @@ impl Database {
             "SELECT c.id, c.manga_id, c.url, c.name, c.number, c.scanlator, c.date_upload, c.read, c.bookmark, c.last_page_read
              FROM chapter c WHERE c.manga_id = ?1 AND {VISIBLE} ORDER BY c.source_order ASC"
         ))?;
+        let rows = stmt
+            .query_map(params![manga_id], chapter_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Chapters of a title that are completely downloaded, in chapter-list order. Unlike
+    /// [`chapters`](Self::chapters) this ignores the translator choice: whatever is on the device
+    /// can be read.
+    pub fn downloaded_chapters(&self, manga_id: i64) -> Result<Vec<StoredChapter>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.manga_id, c.url, c.name, c.number, c.scanlator, c.date_upload, c.read, c.bookmark, c.last_page_read
+             FROM chapter c JOIN download d ON d.chapter_id = c.id
+             WHERE c.manga_id = ?1 AND d.state = 4 ORDER BY c.source_order ASC, c.id ASC",
+        )?;
         let rows = stmt
             .query_map(params![manga_id], chapter_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -854,5 +888,43 @@ mod tests {
         // idempotent: reopening does not run anything twice
         drop(db);
         assert!(Database::open(&path).is_ok());
+    }
+
+    #[test]
+    fn v6_keeps_existing_downloads_and_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v5.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for (i, sql) in MIGRATIONS[..5].iter().enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1)).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO manga (id, source_id, url, title) VALUES (1, 's', '/m', 'T');
+                 INSERT INTO chapter (id, manga_id, url, name) VALUES (2, 1, '/c', 'C');
+                 INSERT INTO download (chapter_id, manga_id, state, pages_total, pages_done, bytes, created_at, updated_at)
+                    VALUES (2, 1, 4, 3, 3, 30, 100, 555);
+                 INSERT INTO tracker_account (id, service, user_id, username) VALUES (4, 'anilist', 'u', 'me');",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let version: usize = db.lock().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let completed: i64 = db
+            .lock()
+            .query_row("SELECT completed_at FROM download WHERE chapter_id = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(completed, 555);
+        assert_eq!(db.list_downloads().unwrap().len(), 1);
+        let account = db.account(4).unwrap();
+        assert_eq!((account.username.as_str(), account.last_error), ("me", None));
+        // opening an up-to-date database again changes nothing
+        drop(db);
+        assert_eq!(Database::open(&path).unwrap().list_downloads().unwrap().len(), 1);
     }
 }

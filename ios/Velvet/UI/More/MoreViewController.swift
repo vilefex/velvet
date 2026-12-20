@@ -2,7 +2,7 @@ import UIKit
 
 final class MoreViewController: UITableViewController {
     private enum Row: CaseIterable {
-        case categories, tracking, downloads, backups, backgroundUpdates, adultContent, mangalibToken, updateLibrary, cancelUpdate, cacheSize, clearCache, about
+        case history, categories, tracking, backups, backgroundUpdates, adultContent, mangalibToken, updateLibrary, cancelUpdate, cacheSize, clearCache, about
     }
 
     init() { super.init(style: .insetGrouped) }
@@ -68,13 +68,16 @@ final class MoreViewController: UITableViewController {
             cell.accessoryType = .disclosureIndicator
         case .tracking:
             config.text = "Tracking"; config.image = UIImage(systemName: "arrow.triangle.2.circlepath")
-            let n = ((try? core.trackerAccounts(service: nil)) ?? []).count
-            config.secondaryText = n == 0 ? nil : "\(n) account\(n == 1 ? "" : "s")"
+            let accounts = (try? core.trackerAccounts(service: nil)) ?? []
+            if accounts.contains(where: { $0.needsReauth }) {
+                config.secondaryText = "Sign in again"
+                config.secondaryTextProperties.color = .systemRed
+            } else {
+                config.secondaryText = accounts.isEmpty ? nil : "\(accounts.count) account\(accounts.count == 1 ? "" : "s")"
+            }
             cell.accessoryType = .disclosureIndicator
-        case .downloads:
-            config.text = "Downloads"; config.image = UIImage(systemName: "arrow.down.circle")
-            let active = ((try? core.downloads()) ?? []).filter { $0.state == .downloading || $0.state == .queued }.count
-            config.secondaryText = active > 0 ? "\(active) in queue" : nil
+        case .history:
+            config.text = "History"; config.image = UIImage(systemName: "clock.arrow.circlepath")
             cell.accessoryType = .disclosureIndicator
         case .backups:
             config.text = "Backups"; config.image = UIImage(systemName: "externaldrive.badge.timemachine")
@@ -125,8 +128,8 @@ final class MoreViewController: UITableViewController {
             navigationController?.pushViewController(CategoriesViewController(), animated: true)
         case .tracking:
             navigationController?.pushViewController(TrackingSettingsViewController(), animated: true)
-        case .downloads:
-            navigationController?.pushViewController(DownloadsViewController(), animated: true)
+        case .history:
+            navigationController?.pushViewController(HistoryViewController(), animated: true)
         case .backups:
             navigationController?.pushViewController(BackupViewController(), animated: true)
         case .cancelUpdate:
