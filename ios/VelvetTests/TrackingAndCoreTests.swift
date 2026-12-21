@@ -71,7 +71,9 @@ final class TrackingAndCoreTests: XCTestCase {
         XCTAssertEqual(request.callbackScheme, "velvet")
         XCTAssertTrue(request.url.hasPrefix("https://myanimelist.net/"))
         XCTAssertTrue(request.url.contains("client_id=public-myanimelist"))
-        XCTAssertTrue(request.url.contains("state=\(request.state)"))
+        let components = try XCTUnwrap(URLComponents(string: request.url))
+        let state = components.queryItems?.first { $0.name == "state" }?.value
+        XCTAssertEqual(state, request.state)
     }
 
     func testCallbackWithWrongStateIsRejected() async throws {

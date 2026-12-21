@@ -896,15 +896,35 @@ async fn website_sessions_are_verified_before_they_are_taken_over() {
 
     // The sign-in page is the service's own website, there is no callback to wait for.
     let kitsu = fx.mgr.begin_auth("kitsu").unwrap();
-    assert_eq!((kitsu.url.as_str(), kitsu.callback_scheme.as_str()), ("https://kitsu.app/", ""));
+    assert_eq!(
+        (kitsu.url.as_str(), kitsu.callback_scheme.as_str()),
+        ("https://kitsu.app/", "")
+    );
     let mu = fx.mgr.begin_auth("mangaupdates").unwrap();
-    assert!(mu.url.starts_with("https://www.mangaupdates.com/account/login"), "{}", mu.url);
-    assert!(fx.mgr.services().unwrap().iter().all(|s| s.id != "kitsu" || s.auth == TrackerAuthKind::WebSession));
+    assert!(
+        mu.url.starts_with("https://www.mangaupdates.com/account/login"),
+        "{}",
+        mu.url
+    );
+    assert!(fx
+        .mgr
+        .services()
+        .unwrap()
+        .iter()
+        .all(|s| s.id != "kitsu" || s.auth == TrackerAuthKind::WebSession));
 
     // A token the service rejects is an Auth error and stores nothing.
-    let err = fx.mgr.complete_web_session("kitsu", "stale", None, None).await.unwrap_err();
+    let err = fx
+        .mgr
+        .complete_web_session("kitsu", "stale", None, None)
+        .await
+        .unwrap_err();
     assert!(matches!(err, VelvetError::Auth(_)));
-    let err = fx.mgr.complete_web_session("mangaupdates", "stale", None, None).await.unwrap_err();
+    let err = fx
+        .mgr
+        .complete_web_session("mangaupdates", "stale", None, None)
+        .await
+        .unwrap_err();
     assert!(matches!(err, VelvetError::Auth(_)));
     assert!(fx.mgr.accounts(None).unwrap().is_empty());
     assert!(fx.mgr.complete_web_session("kitsu", " ", None, None).await.is_err());
@@ -916,10 +936,15 @@ async fn website_sessions_are_verified_before_they_are_taken_over() {
         .await
         .unwrap();
     assert_eq!((k.user_id.as_str(), k.username.as_str()), ("42", "kit"));
-    let stored: Session = serde_json::from_str(&fx.vault.get(&format!("tracker.account.{}", k.id)).unwrap().unwrap()).unwrap();
+    let stored: Session =
+        serde_json::from_str(&fx.vault.get(&format!("tracker.account.{}", k.id)).unwrap().unwrap()).unwrap();
     assert_eq!(stored.refresh_token.as_deref(), Some("web-r"));
     assert!(stored.expires_at > util::now_s());
-    let m = fx.mgr.complete_web_session("mangaupdates", "eyJ.web.mu", None, None).await.unwrap();
+    let m = fx
+        .mgr
+        .complete_web_session("mangaupdates", "eyJ.web.mu", None, None)
+        .await
+        .unwrap();
     assert_eq!((m.user_id.as_str(), m.username.as_str()), ("7", "mu-user"));
 
     // OAuth services do not accept a website session.

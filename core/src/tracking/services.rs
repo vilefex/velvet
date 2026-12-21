@@ -938,7 +938,12 @@ impl Tracker for Kitsu {
         .await;
         let v = match first {
             Err(VelvetError::Auth(_)) => {
-                token_request(&self.http, &url, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await?
+                token_request(
+                    &self.http,
+                    &url,
+                    &[("grant_type", "refresh_token"), ("refresh_token", &rt)],
+                )
+                .await?
             }
             other => other?,
         };
