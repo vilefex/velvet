@@ -7,8 +7,8 @@
 //! | MangaBaka | OAuth 2.0 code + PKCE (S256), refresh token | REST `/v1/my/library` |
 //! | MyAnimeList | OAuth 2.0 code + PKCE (plain), refresh token | REST `/v2/manga` |
 //! | AniList | OAuth 2.0 implicit grant (token in the fragment) | GraphQL |
-//! | Kitsu | OAuth 2.0 password grant, refresh token | JSON:API `/edge` |
-//! | MangaUpdates | username + password → session token | REST `/v1` |
+//! | Kitsu | kitsu.app web sign-in → its OAuth session (no code flow exists), refresh token | JSON:API `/edge` |
+//! | MangaUpdates | website sign-in → session JWT (`Bearer`) | REST `/v1` |
 //! | Shikimori | OAuth 2.0 code, refresh token | REST `/api`, `/api/v2/user_rates` |
 //! | Bangumi | OAuth 2.0 code, refresh token | REST `/v0` |
 //! | Hikka | `reference` hand-over + client secret | REST `api.hikka.io` |
@@ -55,7 +55,7 @@ impl Endpoints {
             anilist_api: "https://graphql.anilist.co".into(),
             kitsu: "https://kitsu.io/api".into(),
             mangaupdates: "https://api.mangaupdates.com".into(),
-            shikimori: "https://shikimori.one".into(),
+            shikimori: "https://shikimori.io".into(),
             bangumi_site: "https://bgm.tv".into(),
             bangumi_api: "https://api.bgm.tv".into(),
             hikka_site: "https://hikka.io".into(),
@@ -857,10 +857,15 @@ impl Tracker for Kitsu {
         "Kitsu"
     }
     fn auth_kind(&self) -> TrackerAuthKind {
-        TrackerAuthKind::Password
+        TrackerAuthKind::WebSession
     }
     fn needs_client_id(&self) -> bool {
         false
+    }
+    /// Kitsu's OAuth server only knows the password grant, so the app signs in on kitsu.app itself and takes
+    /// over the OAuth session the website obtained.
+    fn web_login_url(&self) -> Option<String> {
+        Some("https://kitsu.app/".into())
     }
     /// The public client published in the Kitsu API documentation.
     fn default_client(&self) -> Option<ClientConfig> {
@@ -871,23 +876,33 @@ impl Tracker for Kitsu {
         })
     }
     async fn login(&self, cfg: &ClientConfig, input: &LoginInput) -> Result<Session> {
-        let (user, pass) = (
-            input.username.clone().unwrap_or_default(),
-            input.password.clone().unwrap_or_default(),
-        );
-        let v = token_request(
-            &self.http,
-            &format!("{}/oauth/token", self.base),
-            &[
-                ("grant_type", "password"),
-                ("username", &user),
-                ("password", &pass),
-                ("client_id", &cfg.client_id),
-                ("client_secret", &cfg.client_secret),
-            ],
-        )
-        .await?;
-        let mut session = oauth_session(&v)?;
+        let mut session = if let Some(token) = input.token.clone() {
+            // Session of the kitsu.app website: the token is verified by the profile request below.
+            Session {
+                access_token: token,
+                refresh_token: input.refresh_token.clone(),
+                expires_at: input.expires_in.map(|s| now_s() + s).unwrap_or(0),
+                ..Default::default()
+            }
+        } else {
+            let (user, pass) = (
+                input.username.clone().unwrap_or_default(),
+                input.password.clone().unwrap_or_default(),
+            );
+            let v = token_request(
+                &self.http,
+                &format!("{}/oauth/token", self.base),
+                &[
+                    ("grant_type", "password"),
+                    ("username", &user),
+                    ("password", &pass),
+                    ("client_id", &cfg.client_id),
+                    ("client_secret", &cfg.client_secret),
+                ],
+            )
+            .await?;
+            oauth_session(&v)?
+        };
         let me = send(
             &self.http,
             "GET",
@@ -907,9 +922,12 @@ impl Tracker for Kitsu {
             .refresh_token
             .clone()
             .ok_or_else(|| VelvetError::Auth("no refresh token".into()))?;
-        let v = token_request(
+        let url = format!("{}/oauth/token", self.base);
+        // Tokens of the password grant were issued to Velvet's client, tokens taken over from the website to
+        // the website's own (public) client: try the former, fall back to a plain refresh.
+        let first = token_request(
             &self.http,
-            &format!("{}/oauth/token", self.base),
+            &url,
             &[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", &rt),
@@ -917,7 +935,13 @@ impl Tracker for Kitsu {
                 ("client_secret", &cfg.client_secret),
             ],
         )
-        .await?;
+        .await;
+        let v = match first {
+            Err(VelvetError::Auth(_)) => {
+                token_request(&self.http, &url, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await?
+            }
+            other => other?,
+        };
         oauth_session(&v)
     }
     async fn search(&self, s: &Session, query: &str) -> Result<Vec<TrackSearchResult>> {
@@ -1056,12 +1080,47 @@ impl Tracker for MangaUpdates {
         "MangaUpdates"
     }
     fn auth_kind(&self) -> TrackerAuthKind {
-        TrackerAuthKind::Password
+        TrackerAuthKind::WebSession
     }
     fn needs_client_id(&self) -> bool {
         false
     }
+    /// MangaUpdates has no OAuth. Its website signs members in with a session JWT (a cookie), which is the
+    /// same token the API takes as `Authorization: Bearer`.
+    fn web_login_url(&self) -> Option<String> {
+        Some("https://www.mangaupdates.com/account/login".into())
+    }
     async fn login(&self, _cfg: &ClientConfig, input: &LoginInput) -> Result<Session> {
+        if let Some(token) = input.token.clone() {
+            let session = Session {
+                access_token: token,
+                ..Default::default()
+            };
+            let reply = send_raw(
+                &self.http,
+                "GET",
+                &format!("{}/v1/account/profile", self.base),
+                &bearer(&session),
+                None,
+            )
+            .await?;
+            let v = match reply.status {
+                200..=299 => reply.json()?,
+                401 | 403 | 404 => return Err(VelvetError::Auth("the MangaUpdates session is not valid".into())),
+                _ => {
+                    util::check(reply)?;
+                    Value::Null
+                }
+            };
+            let user_id = opt_str(&v["user_id"]).or_else(|| opt_str(&v["context"]["user_id"]));
+            let username = opt_str(&v["username"]).or_else(|| opt_str(&v["context"]["username"]));
+            let user_id = user_id.ok_or_else(|| VelvetError::Auth("the MangaUpdates session is not valid".into()))?;
+            return Ok(Session {
+                username: username.unwrap_or_else(|| user_id.clone()),
+                user_id,
+                ..session
+            });
+        }
         let body = json!({ "username": input.username, "password": input.password });
         let reply = send_raw(
             &self.http,

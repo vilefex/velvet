@@ -874,3 +874,60 @@ async fn sessions_are_renewed_ahead_of_expiry_and_dead_ones_are_flagged() {
     let again = fx.db.account(revoked).unwrap();
     assert!(!again.needs_reauth && again.last_error.is_none());
 }
+
+#[tokio::test]
+async fn website_sessions_are_verified_before_they_are_taken_over() {
+    let server = serve(|r| {
+        let path = r.path.split('?').next().unwrap().to_string();
+        let auth = r.headers.get("authorization").cloned().unwrap_or_default();
+        match (r.method.as_str(), path.as_str()) {
+            ("GET", "/kitsu/edge/users") if auth == "Bearer web-k" => {
+                MockResponse::json(json!({"data": [{"id": "42", "attributes": {"name": "kit"}}]}))
+            }
+            ("GET", "/mu/v1/account/profile") if auth == "Bearer eyJ.web.mu" => {
+                MockResponse::json(json!({"user_id": 7, "username": "mu-user"}))
+            }
+            ("GET", _) => MockResponse::status(401, r#"{"errors":[{"title":"Unauthorized"}]}"#),
+            _ => MockResponse::status(500, "unexpected"),
+        }
+    })
+    .await;
+    let fx = fixture(&server);
+
+    // The sign-in page is the service's own website, there is no callback to wait for.
+    let kitsu = fx.mgr.begin_auth("kitsu").unwrap();
+    assert_eq!((kitsu.url.as_str(), kitsu.callback_scheme.as_str()), ("https://kitsu.app/", ""));
+    let mu = fx.mgr.begin_auth("mangaupdates").unwrap();
+    assert!(mu.url.starts_with("https://www.mangaupdates.com/account/login"), "{}", mu.url);
+    assert!(fx.mgr.services().unwrap().iter().all(|s| s.id != "kitsu" || s.auth == TrackerAuthKind::WebSession));
+
+    // A token the service rejects is an Auth error and stores nothing.
+    let err = fx.mgr.complete_web_session("kitsu", "stale", None, None).await.unwrap_err();
+    assert!(matches!(err, VelvetError::Auth(_)));
+    let err = fx.mgr.complete_web_session("mangaupdates", "stale", None, None).await.unwrap_err();
+    assert!(matches!(err, VelvetError::Auth(_)));
+    assert!(fx.mgr.accounts(None).unwrap().is_empty());
+    assert!(fx.mgr.complete_web_session("kitsu", " ", None, None).await.is_err());
+
+    // Valid website sessions become accounts; the credentials land in the secret store only.
+    let k = fx
+        .mgr
+        .complete_web_session("kitsu", "web-k", Some("web-r".into()), Some(3600))
+        .await
+        .unwrap();
+    assert_eq!((k.user_id.as_str(), k.username.as_str()), ("42", "kit"));
+    let stored: Session = serde_json::from_str(&fx.vault.get(&format!("tracker.account.{}", k.id)).unwrap().unwrap()).unwrap();
+    assert_eq!(stored.refresh_token.as_deref(), Some("web-r"));
+    assert!(stored.expires_at > util::now_s());
+    let m = fx.mgr.complete_web_session("mangaupdates", "eyJ.web.mu", None, None).await.unwrap();
+    assert_eq!((m.user_id.as_str(), m.username.as_str()), ("7", "mu-user"));
+
+    // OAuth services do not accept a website session.
+    assert!(fx.mgr.complete_web_session("anilist", "x", None, None).await.is_err());
+}
+
+#[test]
+fn shikimori_uses_its_current_domain() {
+    // shikimori.one answers every request with a 301 to shikimori.io, which would drop POSTed token requests.
+    assert_eq!(Endpoints::production().shikimori, "https://shikimori.io");
+}

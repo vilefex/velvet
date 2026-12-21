@@ -26,7 +26,32 @@ final class TrackingAndCoreTests: XCTestCase {
             let brand = TrackerBrand.brand(for: s.id)
             XCTAssertTrue(TrackerBrand.all.contains { $0.id == s.id }, s.id)
             XCTAssertEqual(brand.logo(side: 40).size, CGSize(width: 40, height: 40))
+            // the real logo is bundled - not the neutral placeholder
+            XCTAssertNotNil(brand.bundledLogo, "missing logo asset \(brand.assetName)")
         }
+    }
+
+    func testKitsuAndMangaUpdatesSignInOnTheirWebsites() throws {
+        let core = try makeCore()
+        let kitsu = try core.trackerBeginAuth(service: "kitsu")
+        XCTAssertEqual(kitsu.url, "https://kitsu.app/")
+        XCTAssertTrue(try core.trackerBeginAuth(service: "mangaupdates").url.hasPrefix("https://www.mangaupdates.com/"))
+        for s in try core.trackerServices() where ["kitsu", "mangaupdates"].contains(s.id) {
+            XCTAssertEqual(s.auth, .webSession)
+        }
+    }
+
+    func testSessionCookieCandidatesPreferJWTs() {
+        func cookie(_ name: String, _ value: String) -> HTTPCookie {
+            HTTPCookie(properties: [.name: name, .value: value, .domain: "www.mangaupdates.com", .path: "/"])!
+        }
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.c2lnbmF0dXJlc2lnbmF0dXJl"
+        let found = TrackerWebLoginViewController.sessionTokenCandidates([
+            cookie("theme", "dark"),
+            cookie("csrf_token", "abcdefghijklmnopqrstuvwxyz"),
+            cookie("secure_session", jwt),
+        ])
+        XCTAssertEqual(found, [jwt, "abcdefghijklmnopqrstuvwxyz"])
     }
 
     func testSignInNeedsNoUserSuppliedApplicationData() throws {

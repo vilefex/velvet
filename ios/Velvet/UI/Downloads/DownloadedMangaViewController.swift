@@ -9,6 +9,7 @@ final class DownloadedMangaViewController: UIViewController, UITableViewDataSour
     private var timer: Timer?
     private let tableView = UITableView(frame: .zero, style: .plain)
     private let header = DownloadedMangaHeaderView()
+    private let separator = UIView()
     private let emptyLabel = UILabel()
 
     init(mangaID: Int64) {
@@ -21,13 +22,35 @@ final class DownloadedMangaViewController: UIViewController, UITableViewDataSour
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         navigationItem.largeTitleDisplayMode = .never
-        tableView.frame = view.bounds
-        tableView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // Title info lives in its own area above the list; the list scrolls underneath it, never behind it.
+        header.translatesAutoresizingMaskIntoConstraints = false
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        separator.backgroundColor = .separator
+        tableView.translatesAutoresizingMaskIntoConstraints = false
         tableView.dataSource = self
         tableView.delegate = self
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "chapter")
-        tableView.tableHeaderView = header
+        tableView.contentInsetAdjustmentBehavior = .automatic
+        tableView.sectionHeaderTopPadding = 0
         view.addSubview(tableView)
+        view.addSubview(header)
+        view.addSubview(separator)
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: guide.topAnchor),
+            header.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            separator.topAnchor.constraint(equalTo: header.bottomAnchor),
+            separator.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            separator.heightAnchor.constraint(equalToConstant: 1 / UIScreen.main.scale),
+            tableView.topAnchor.constraint(equalTo: separator.bottomAnchor),
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            // On a landscape phone the list keeps at least half of the screen.
+            header.heightAnchor.constraint(lessThanOrEqualTo: guide.heightAnchor, multiplier: 0.5),
+        ])
         reload(force: true)
     }
 
@@ -41,15 +64,6 @@ final class DownloadedMangaViewController: UIViewController, UITableViewDataSour
         super.viewWillDisappear(animated)
         timer?.invalidate()
         timer = nil
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        let width = tableView.bounds.width
-        if header.frame.width != width {
-            header.frame = CGRect(x: 0, y: 0, width: width, height: header.fittingHeight(width: width))
-            tableView.tableHeaderView = header
-        }
     }
 
     private func signature(_ list: [DownloadItem]) -> [String] {
@@ -69,7 +83,6 @@ final class DownloadedMangaViewController: UIViewController, UITableViewDataSour
             title = entry.title
             let bases = core.sources().first { $0.id == entry.sourceId }?.baseUrl
             header.configure(entry: entry, referer: bases)
-            view.setNeedsLayout()
         }
         guard force || signature(list) != signature(items) else { return }
         items = list
@@ -120,6 +133,10 @@ final class DownloadedMangaViewController: UIViewController, UITableViewDataSour
     // MARK: Table
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { items.count }
+
+    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        items.count == 1 ? "1 chapter" : "\(items.count) chapters"
+    }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "chapter", for: indexPath)
@@ -182,7 +199,8 @@ final class DownloadedMangaViewController: UIViewController, UITableViewDataSour
     }
 }
 
-/// Cover, title, source and totals at the top of a downloaded title.
+/// Cover, title, source and totals at the top of a downloaded title. Laid out with Auto Layout, so the height
+/// follows the text (long titles wrap and are cut at three lines) and never overlaps the chapter list.
 final class DownloadedMangaHeaderView: UIView {
     private let cover = UIImageView()
     private let titleLabel = UILabel()
@@ -190,24 +208,58 @@ final class DownloadedMangaHeaderView: UIView {
     private let summaryLabel = UILabel()
     private var coverURL: String?
     private var loadTask: Task<Void, Never>?
-    private let coverWidth: CGFloat = 84
+    private let coverWidth: CGFloat = 76
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        backgroundColor = .systemBackground
         cover.contentMode = .scaleAspectFill
         cover.clipsToBounds = true
         cover.layer.cornerRadius = 8
         cover.layer.cornerCurve = .continuous
         cover.backgroundColor = .secondarySystemFill
+        cover.translatesAutoresizingMaskIntoConstraints = false
+        cover.setContentHuggingPriority(.required, for: .horizontal)
         titleLabel.font = .systemFont(ofSize: 20, weight: .bold)
-        titleLabel.numberOfLines = 4
+        titleLabel.numberOfLines = 3
+        titleLabel.lineBreakMode = .byTruncatingTail
         sourceLabel.font = .systemFont(ofSize: 14)
         sourceLabel.textColor = .secondaryLabel
         sourceLabel.numberOfLines = 2
         summaryLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         summaryLabel.textColor = Theme.accent
         summaryLabel.numberOfLines = 2
-        [cover, titleLabel, sourceLabel, summaryLabel].forEach(addSubview)
+
+        let texts = UIStackView(arrangedSubviews: [titleLabel, sourceLabel, summaryLabel])
+        texts.axis = .vertical
+        texts.alignment = .fill
+        texts.spacing = 4
+        texts.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(cover)
+        addSubview(texts)
+
+        let coverHeight = (coverWidth * Theme.coverAspect).rounded()
+        NSLayoutConstraint.activate([
+            cover.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            cover.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            cover.widthAnchor.constraint(equalToConstant: coverWidth),
+            cover.heightAnchor.constraint(equalToConstant: coverHeight),
+
+            texts.leadingAnchor.constraint(equalTo: cover.trailingAnchor, constant: 14),
+            texts.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            texts.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+        ])
+        // Bottom margins are soft so the height cap set by the controller (landscape) can never be unsatisfiable.
+        for item in [cover.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -14),
+                     texts.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -14)] {
+            item.priority = .defaultHigh
+            item.isActive = true
+        }
+        clipsToBounds = true
+        // The header is as tall as the taller of cover and text.
+        let minimum = heightAnchor.constraint(greaterThanOrEqualToConstant: coverHeight + 28)
+        minimum.priority = .defaultHigh
+        minimum.isActive = true
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
@@ -216,7 +268,6 @@ final class DownloadedMangaHeaderView: UIView {
         sourceLabel.text = entry.sourceName
         summaryLabel.text = [DownloadPresentation.subtitle(entry), DownloadPresentation.bytes(entry.bytes)]
             .filter { !$0.isEmpty }.joined(separator: " · ")
-        setNeedsLayout()
         guard let url = entry.coverUrl, url != coverURL else { return }
         coverURL = url
         loadTask?.cancel()
@@ -224,30 +275,6 @@ final class DownloadedMangaHeaderView: UIView {
         loadTask = Task { [weak self] in
             guard let image = try? await imagePipeline.image(request), !Task.isCancelled else { return }
             await MainActor.run { if self?.coverURL == url { self?.cover.image = image } }
-        }
-    }
-
-    func fittingHeight(width: CGFloat) -> CGFloat {
-        max(coverWidth * Theme.coverAspect, textHeight(width: width)) + 32
-    }
-
-    private func textHeight(width: CGFloat) -> CGFloat {
-        let w = width - 16 - coverWidth - 14 - 16
-        return [titleLabel, sourceLabel, summaryLabel].reduce(CGFloat(8)) {
-            $0 + ceil($1.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude)).height) + 4
-        }
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        cover.frame = CGRect(x: 16, y: 16, width: coverWidth, height: (coverWidth * Theme.coverAspect).rounded())
-        let x = cover.frame.maxX + 14
-        let w = bounds.width - x - 16
-        var y: CGFloat = 20
-        for label in [titleLabel, sourceLabel, summaryLabel] {
-            let h = ceil(label.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude)).height)
-            label.frame = CGRect(x: x, y: y, width: w, height: h)
-            y += h + 4
         }
     }
 }

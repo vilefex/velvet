@@ -74,6 +74,10 @@ pub enum TrackerAuthKind {
     Password,
     /// Browser sign-in returning a one-time `reference` (Hikka).
     Reference,
+    /// The service has no OAuth sign-in for apps (Kitsu, MangaUpdates): the user signs in on the real
+    /// website inside the app and the API session of that website is verified and taken over
+    /// ([`TrackingManager::complete_web_session`]).
+    WebSession,
 }
 
 /// OAuth application credentials of the app on a service.
@@ -99,6 +103,8 @@ pub struct LoginInput {
     pub redirect_uri: String,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// Refresh token that came with a web session (`token` is its access token).
+    pub refresh_token: Option<String>,
 }
 
 /// What is kept in the secret store for an account.
@@ -152,6 +158,10 @@ pub trait Tracker: Send + Sync {
     }
     /// Pre-registered public client (documented by the service), used when the user configured none.
     fn default_client(&self) -> Option<ClientConfig> {
+        None
+    }
+    /// The service's own sign-in page, for services with [`TrackerAuthKind::WebSession`].
+    fn web_login_url(&self) -> Option<String> {
         None
     }
     fn authorize_url(&self, _cfg: &ClientConfig, _redirect: &str, _state: &str, _verifier: &str) -> Result<String> {
@@ -451,12 +461,28 @@ impl TrackingManager {
         }
     }
 
-    /// Starts a browser sign-in. Open `url` in `ASWebAuthenticationSession` and pass the callback
-    /// URL to [`complete_auth`](Self::complete_auth).
+    /// Starts a browser sign-in. Open `url` in the in-app web view. OAuth services redirect to
+    /// `callback_scheme://...`: pass that URL to [`complete_auth`](Self::complete_auth). For
+    /// [`TrackerAuthKind::WebSession`] services `url` is the website's own sign-in page, there is no
+    /// callback (`callback_scheme` is empty) and the session is handed over with
+    /// [`complete_web_session`](Self::complete_web_session).
     pub fn begin_auth(&self, service: &str) -> Result<AuthRequest> {
         let t = self.tracker(service)?;
-        if t.auth_kind() == TrackerAuthKind::Password {
-            return Err(VelvetError::Auth(format!("{} uses a username and password", t.name())));
+        match t.auth_kind() {
+            TrackerAuthKind::Password => {
+                return Err(VelvetError::Auth(format!("{} uses a username and password", t.name())))
+            }
+            TrackerAuthKind::WebSession => {
+                let url = t
+                    .web_login_url()
+                    .ok_or_else(|| VelvetError::Auth(format!("{} has no sign-in page", t.name())))?;
+                return Ok(AuthRequest {
+                    url,
+                    callback_scheme: String::new(),
+                    state: String::new(),
+                });
+            }
+            _ => {}
         }
         let cfg = self.client(service)?;
         self.check_client(&t, &cfg)?;
@@ -516,9 +542,41 @@ impl TrackingManager {
         self.store_account(service, session)
     }
 
+    /// Takes over the API session a service's own website created after the user signed in there
+    /// (services with [`TrackerAuthKind::WebSession`]). The token is verified against the service's API
+    /// before anything is stored; a rejected token is an [`VelvetError::Auth`].
+    pub async fn complete_web_session(
+        &self,
+        service: &str,
+        token: &str,
+        refresh_token: Option<String>,
+        expires_in: Option<i64>,
+    ) -> Result<TrackerAccount> {
+        let t = self.tracker(service)?;
+        if t.auth_kind() != TrackerAuthKind::WebSession {
+            return Err(VelvetError::Auth(format!("{} uses its OAuth sign-in page", t.name())));
+        }
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(VelvetError::Auth("the website has not created a session yet".into()));
+        }
+        let cfg = self.client(service)?;
+        self.check_client(&t, &cfg)?;
+        let input = LoginInput {
+            token: Some(token.to_string()),
+            refresh_token: refresh_token.filter(|r| !r.trim().is_empty()),
+            expires_in: expires_in.filter(|s| *s > 0),
+            ..Default::default()
+        };
+        let session = t.login(&cfg, &input).await?;
+        self.store_account(service, session)
+    }
+
+    /// Direct username / password exchange for services whose API offers it (Kitsu, MangaUpdates).
+    /// The app has no screen for it - sign-in goes through the website - this is for tests and tooling.
     pub async fn login_password(&self, service: &str, username: &str, password: &str) -> Result<TrackerAccount> {
         let t = self.tracker(service)?;
-        if t.auth_kind() != TrackerAuthKind::Password {
+        if !matches!(t.auth_kind(), TrackerAuthKind::Password | TrackerAuthKind::WebSession) {
             return Err(VelvetError::Auth(format!("{} uses browser sign-in", t.name())));
         }
         let cfg = self.client(service)?;

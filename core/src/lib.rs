@@ -658,6 +658,20 @@ impl VelvetCore {
         self.tracking.complete_auth(&service, &callback_url).await
     }
 
+    /// Finishes a web sign-in of a service without OAuth (Kitsu, MangaUpdates): `token` is the API session
+    /// the service's own website created in the in-app web view. It is verified before it is stored.
+    pub async fn tracker_complete_web_session(
+        &self,
+        service: String,
+        token: String,
+        refresh_token: Option<String>,
+        expires_in: Option<i64>,
+    ) -> Result<TrackerAccount> {
+        self.tracking
+            .complete_web_session(&service, &token, refresh_token, expires_in)
+            .await
+    }
+
     pub async fn tracker_login_password(
         &self,
         service: String,

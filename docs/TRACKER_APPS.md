@@ -1,5 +1,10 @@
 # Registering Velvet's tracker applications
 
+Every service signs the user in on **its own website**, shown in Velvet's in-app web view (`WKWebView`, no external
+browser, no Velvet-made form). OAuth services redirect to `velvet://auth/<service>` inside that web view; Kitsu and
+MangaUpdates, which offer no OAuth sign-in for apps, are signed in on their real sites and Velvet takes over the API
+session the site created (verified against the API before it is stored in the Keychain).
+
 Users connect a tracker with one tap and never see client IDs. For that, the **project** (or whoever publishes a build)
 registers one OAuth application per service once and builds the IDs into the app. This page is for maintainers.
 
@@ -19,8 +24,8 @@ registers one OAuth application per service once and builds the IDs into the app
 | Shikimori | shikimori.one → OAuth applications | secret → broker `SHIKIMORI_CLIENT_SECRET` | `SHIKIMORI_CLIENT_ID` |
 | Bangumi | bgm.tv → Developer → Applications | secret → broker `BANGUMI_CLIENT_SECRET` | `BANGUMI_CLIENT_ID` |
 | Hikka | hikka.io → client settings | secret → broker `HIKKA_CLIENT_SECRET` | `HIKKA_CLIENT_REFERENCE` |
-| Kitsu | – | password grant with Kitsu's published public client | – |
-| MangaUpdates | – | API login with username + password | – |
+| Kitsu | – | no OAuth sign-in for apps: sign-in on kitsu.app in the in-app web view, the website's OAuth session is verified and taken over | – |
+| MangaUpdates | – | no OAuth: sign-in on mangaupdates.com in the in-app web view, the site's session JWT (cookie) is verified against `/v1/account/profile` and used as `Bearer` | – |
 
 The settings are empty in the repository, so a build made without them still works: services that need no
 application (Kitsu, MangaUpdates) connect, the others show *Not available in this build* with the reason.
