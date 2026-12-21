@@ -10,7 +10,13 @@ import WebKit
 /// * `.webSession` - services with no OAuth sign-in for apps (Kitsu, MangaUpdates). The user signs in on the
 ///   real site; once the site has created its own session, the API token of that session (Kitsu: the OAuth
 ///   token the web app keeps; MangaUpdates: the JWT session cookie) is handed to the core, which verifies it
-///   against the service's API before anything is stored (iOS Keychain).
+///   against the service's API before anything is stored (iOS Keychain). Hikka (the site's `auth` cookie) and
+///   MangaBaka (a personal access token that the signed-in site session creates) use this flow too when the
+///   build has no OAuth application for them.
+/// * `.provision` - AniList and MyAnimeList without an OAuth application in the build. The user signs in on the
+///   real site; Velvet then registers an application for that account (AniList: the site's own client API;
+///   MyAnimeList: the API settings form is pre-filled, the user only presses Submit), reads its public client ID
+///   and hands it to the core. `onProvisioned` then starts the regular OAuth sign-in.
 ///
 /// Cookies live in the persistent WebKit store, so a returning user does not retype anything; "add another
 /// account" uses a throw-away store so a second account can be chosen.
@@ -18,7 +24,11 @@ final class TrackerWebLoginViewController: UIViewController, WKNavigationDelegat
     enum Flow {
         case oauth(callbackScheme: String)
         case webSession
+        case provision
     }
+
+    /// Called after the application was registered (`.provision`).
+    var onProvisioned: (() -> Void)?
 
     private let service: TrackerInfo
     private let startURL: URL
@@ -34,6 +44,7 @@ final class TrackerWebLoginViewController: UIViewController, WKNavigationDelegat
     private var triedSessions = Set<String>()
     private var nextAttempt = Date.distantPast
     private var clearedStaleSession = false
+    private var probing = false
 
     init(service: TrackerInfo, startURL: URL, flow: Flow, ephemeral: Bool,
          onConnected: @escaping (TrackerAccount) -> Void) {
@@ -64,8 +75,15 @@ final class TrackerWebLoginViewController: UIViewController, WKNavigationDelegat
                                                             primaryAction: UIAction { [weak self] _ in
             self?.webView.reload()
         })
-        if case .webSession = flow {
+        switch flow {
+        case .webSession:
             navigationItem.prompt = "Sign in on the \(service.name) website - Velvet continues automatically"
+        case .provision:
+            navigationItem.prompt = service.id == "myanimelist"
+                ? "Sign in, then press Submit on the form - Velvet fills it in and continues"
+                : "Sign in once - Velvet then sets up its \(service.name) connection automatically"
+        case .oauth:
+            break
         }
         title = startURL.host
 
@@ -106,7 +124,7 @@ final class TrackerWebLoginViewController: UIViewController, WKNavigationDelegat
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard case .webSession = flow, pollTimer == nil else { return }
+        guard pollsSite, pollTimer == nil else { return }
         // Single-page sites change their session without navigating, so the page is also checked periodically.
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.probeSession()
@@ -119,6 +137,12 @@ final class TrackerWebLoginViewController: UIViewController, WKNavigationDelegat
             pollTimer?.invalidate()
             pollTimer = nil
         }
+    }
+
+    /// Flows that watch the website (periodically, single-page sites change without navigating).
+    private var pollsSite: Bool {
+        if case .oauth = flow { return false }
+        return true
     }
 
     // MARK: Navigation
@@ -211,8 +235,14 @@ final class TrackerWebLoginViewController: UIViewController, WKNavigationDelegat
     // MARK: Web session (Kitsu, MangaUpdates)
 
     private func probeSession() {
-        guard case .webSession = flow, !finishing, Date() >= nextAttempt else { return }
-        if service.id == "kitsu" {
+        guard pollsSite, !finishing, Date() >= nextAttempt else { return }
+        if case .provision = flow {
+            probeProvisioning()
+            return
+        }
+        if service.id == "mangabaka" {
+            mintMangaBakaToken()
+        } else if service.id == "kitsu" {
             webView.evaluateJavaScript(Self.storedTokenScript) { [weak self] result, _ in
                 guard let self, !self.finishing else { return }
                 if let text = result as? String, let data = text.data(using: .utf8),
@@ -341,6 +371,193 @@ final class TrackerWebLoginViewController: UIViewController, WKNavigationDelegat
       }
       return JSON.stringify(scan(window.localStorage) || scan(window.sessionStorage));
     })();
+    """
+
+
+    // MARK: MangaBaka (personal access token)
+
+    /// MangaBaka's API takes personal access tokens (`mb-...`) in `x-api-key`; the website creates them for a
+    /// signed-in user (Settings → API tokens). Velvet asks the site to create one with the session the user just
+    /// created - the same request the site's own settings page sends - and verifies it with the core.
+    private func mintMangaBakaToken() {
+        guard !probing, let host = webView.url?.host, host.hasSuffix("mangabaka.org") else { return }
+        probing = true
+        webView.callAsyncJavaScript(Self.mangaBakaTokenScript, arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self else { return }
+            self.probing = false
+            guard !self.finishing else { return }
+            if case .success(let value) = result, let token = value as? String, token.hasPrefix("mb-") {
+                self.nextAttempt = Date().addingTimeInterval(20)
+                self.submit(token: token, refresh: nil, expiresIn: nil, credible: false)
+            }
+        }
+    }
+
+    /// Returns a fresh personal access token of the signed-in user, `null` while nobody is signed in. Older
+    /// "Velvet" tokens are removed first (an account may hold only a few).
+    private static let mangaBakaTokenScript = """
+    try {
+      const call = async (path, init) => {
+        const r = await fetch(path, Object.assign({ credentials: 'include', headers: { 'Content-Type': 'application/json' } }, init || {}));
+        let body = null;
+        try { body = await r.json(); } catch (e) {}
+        return { ok: r.ok, body: body };
+      };
+      const session = await call('/auth/get-session');
+      if (!session.ok || !session.body || !session.body.user) return null;
+      const listed = await call('/auth/api-key/list');
+      const items = Array.isArray(listed.body) ? listed.body : ((listed.body && (listed.body.apiKeys || listed.body.keys)) || []);
+      for (const k of items) {
+        if (k && k.id && typeof k.name === 'string' && k.name.indexOf('Velvet') === 0) {
+          await call('/auth/api-key/delete', { method: 'POST', body: JSON.stringify({ keyId: k.id }) });
+        }
+      }
+      const made = await call('/auth/api-key/create', { method: 'POST', body: JSON.stringify({ name: 'Velvet', prefix: 'mb-' }) });
+      return (made.ok && made.body && typeof made.body.key === 'string') ? made.body.key : null;
+    } catch (e) { return null; }
+    """
+
+    // MARK: Provisioning (AniList, MyAnimeList)
+
+    private func probeProvisioning() {
+        guard !probing, let host = webView.url?.host else { return }
+        let script: String
+        switch service.id {
+        case "anilist" where host.hasSuffix("anilist.co"): script = Self.aniListClientScript
+        case "myanimelist" where host.hasSuffix("myanimelist.net"): script = Self.myAnimeListClientScript
+        default: return
+        }
+        probing = true
+        webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self else { return }
+            self.probing = false
+            guard !self.finishing, case .success(let value) = result,
+                  let text = value as? String, let data = text.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            if let id = obj["client_id"] as? String, !id.isEmpty {
+                self.storeClient(id)
+            } else if let next = obj["goto"] as? String, let url = URL(string: next), url.host == self.webView.url?.host,
+                      self.webView.url?.absoluteString != next {
+                self.webView.load(URLRequest(url: url))
+            } else if service.id == "anilist" {
+                self.nextAttempt = Date().addingTimeInterval(4)
+            }
+        }
+    }
+
+    private func storeClient(_ id: String) {
+        guard !finishing else { return }
+        finishing = true
+        setBusy(true)
+        do {
+            try core.trackerProvisionClient(service: service.id, clientId: id)
+            pollTimer?.invalidate()
+            pollTimer = nil
+            let done = onProvisioned
+            dismiss(animated: true) { done?() }
+        } catch {
+            finishing = false
+            setBusy(false)
+            nextAttempt = Date().addingTimeInterval(15)
+            presentFailure(error, closeAfter: false)
+        }
+    }
+
+    /// AniList keeps the user's API clients behind its own REST endpoint (Settings → Developer). Finds the
+    /// "Velvet" client of the signed-in user or creates it, and returns its ID.
+    private static let aniListClientScript = """
+    try {
+      const redirect = 'velvet://auth/anilist';
+      const headers = { 'Accept': 'application/json', 'x-csrf-token': window.al_token };
+      const list = async () => {
+        const r = await fetch('/api/v2/oauth/clients', { credentials: 'include', headers: headers });
+        if (!r.ok) return null;
+        try { return await r.json(); } catch (e) { return null; }
+      };
+      const find = (items) => Array.isArray(items) ? items.find(c => c && c.name === 'Velvet' && c.redirect === redirect) : null;
+      let mine = find(await list());
+      if (!mine) {
+        await fetch('/api/v2/oauth/clients', {
+          method: 'POST', credentials: 'include',
+          headers: Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded' }, headers),
+          body: new URLSearchParams({ name: 'Velvet', redirect: redirect }).toString()
+        });
+        mine = find(await list());
+      }
+      return JSON.stringify({ client_id: (mine && mine.id !== undefined && mine.id !== null) ? String(mine.id) : null });
+    } catch (e) { return JSON.stringify({}); }
+    """
+
+    /// MyAnimeList: finds the client ID of the "Velvet" application on the API settings pages; when there is none
+    /// it opens the "create" form and pre-fills it (App Type "other" = public client with PKCE). The user presses
+    /// Submit, the next pass reads the new client ID.
+    private static let myAnimeListClientScript = """
+    try {
+      const redirect = 'velvet://auth/myanimelist';
+      const path = location.pathname;
+      if (/^\\/(login|register|forgot_password)/.test(path)) return JSON.stringify({});
+      const clientId = (html) => {
+        if (html.indexOf(redirect) < 0 && html.indexOf('Velvet') < 0) return null;
+        const at = html.search(/client\\s*id/i);
+        if (at < 0) return null;
+        const m = html.slice(at, at + 600).match(/[0-9a-f]{32}/i);
+        return m ? m[0] : null;
+      };
+      const text = (el) => (el.innerText || el.textContent || '');
+      if (path.indexOf('/apiconfig/create') === 0) {
+        if (window.__velvetFilled) return JSON.stringify({});
+        window.__velvetFilled = true;
+        const form = document.querySelector('form[action*="apiconfig"]') || document.querySelector('form');
+        if (!form) return JSON.stringify({});
+        const fire = (el) => { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); };
+        const pick = (select, re) => {
+          for (const o of select.options) { if (re.test(o.value) || re.test(o.text)) { select.value = o.value; fire(select); return true; } }
+          return false;
+        };
+        for (const el of form.querySelectorAll('input, select, textarea')) {
+          const key = ((el.name || '') + ' ' + (el.id || '')).toLowerCase();
+          if (['hidden', 'submit', 'button', 'file'].indexOf(el.type) >= 0) continue;
+          if (el.tagName === 'SELECT') {
+            if (/type/.test(key)) pick(el, /^other$/i);
+            else if (/commercial|purpose|usage|use/.test(key)) pick(el, /non.?commercial|hobby|personal|not.?commercial/i);
+            continue;
+          }
+          if (el.type === 'checkbox') { if (/agree|terms|accept|policy/.test(key)) { el.checked = true; fire(el); } continue; }
+          if (el.type === 'radio') {
+            const label = ((el.value || '') + ' ' + (el.parentElement ? text(el.parentElement) : '')).toLowerCase();
+            if (/type/.test(key) && /(^|\\s)other(\\s|$)/.test(label)) { el.checked = true; fire(el); }
+            if (/commercial/.test(key) && /(^| )(no|non|0|hobby|personal)/.test(label.trim())) { el.checked = true; fire(el); }
+            continue;
+          }
+          if (el.value) continue;
+          let v = null;
+          if (/redirect/.test(key)) v = redirect;
+          else if (/home|url|site/.test(key)) v = 'https://github.com/vilefex/velvet';
+          else if (/desc|about|summary/.test(key)) v = 'Velvet is a manga reader that syncs reading progress to MyAnimeList.';
+          else if (/org|company/.test(key)) v = 'Velvet';
+          else if (/purpose/.test(key)) v = 'Personal manga tracking';
+          else if (/name/.test(key)) v = 'Velvet';
+          if (v !== null) { el.value = v; fire(el); }
+        }
+        return JSON.stringify({});
+      }
+      if (path.indexOf('/apiconfig') === 0) {
+        let id = clientId(text(document.body));
+        if (id) return JSON.stringify({ client_id: id });
+        const seen = {};
+        const links = Array.from(document.querySelectorAll('a[href*="/apiconfig/"]'))
+          .map(a => a.href).filter(h => !/create|delete|logout/.test(h) && !seen[h] && (seen[h] = true)).slice(0, 8);
+        for (const href of links) {
+          const r = await fetch(href, { credentials: 'include' });
+          if (!r.ok) continue;
+          id = clientId(await r.text());
+          if (id) return JSON.stringify({ client_id: id });
+        }
+        if (path === '/apiconfig' || path === '/apiconfig/') return JSON.stringify({ goto: location.origin + '/apiconfig/create' });
+        return JSON.stringify({});
+      }
+      return JSON.stringify({ goto: location.origin + '/apiconfig' });
+    } catch (e) { return JSON.stringify({}); }
     """
 
     // MARK: Finishing

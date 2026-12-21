@@ -1,7 +1,11 @@
 import UIKit
 
+/// The title page. Opened from Downloads (`downloadsOnly`) it is the very same page - same header, same rows,
+/// same gestures - but lists only the chapters that are downloaded (or still downloading) on this device and
+/// reads them offline.
 final class MangaDetailViewController: UIViewController, UITableViewDelegate {
     private let mangaID: Int64
+    private let downloadsOnly: Bool
     private var manga: StoredManga?
     private var chapters: [StoredChapter] = []
     private var chaptersByID: [Int64: StoredChapter] = [:]
@@ -14,8 +18,9 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
     private let readButton = UIButton(type: .system)
     private let refresh = UIRefreshControl()
 
-    init(mangaID: Int64) {
+    init(mangaID: Int64, downloadsOnly: Bool = false) {
         self.mangaID = mangaID
+        self.downloadsOnly = downloadsOnly
         super.init(nibName: nil, bundle: nil)
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -29,7 +34,7 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
         tableView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         tableView.delegate = self
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "chapter")
-        tableView.refreshControl = refresh
+        if !downloadsOnly { tableView.refreshControl = refresh }
         tableView.allowsMultipleSelectionDuringEditing = true
         tableView.contentInset.bottom = 70
         tableView.verticalScrollIndicatorInsets.bottom = 70
@@ -67,7 +72,7 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
         view.addSubview(readButton)
 
         reload()
-        if chapters.isEmpty { refresh.beginRefreshing(); refreshFromSource() }
+        if chapters.isEmpty, !downloadsOnly { refresh.beginRefreshing(); refreshFromSource() }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -101,8 +106,19 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
         manga = m
         title = m.info.title
         chapters = (try? core.chapters(mangaId: mangaID)) ?? []
-        chaptersByID = Dictionary(uniqueKeysWithValues: chapters.map { ($0.id, $0) })
         loadDownloadStates()
+        if downloadsOnly {
+            // Downloads of another translator are kept too, so the list is not limited to the chosen one.
+            var seen = Set(chapters.map { $0.id })
+            let extra = ((try? core.downloadedChapters(mangaId: mangaID)) ?? []).filter { seen.insert($0.id).inserted }
+            chapters = (chapters + extra).filter { downloadItems[$0.id] != nil }
+            if chapters.isEmpty {
+                // everything of this title was removed: it is gone from Downloads, so is this page
+                if isViewLoaded, view.window != nil { navigationController?.popViewController(animated: true) }
+                return
+            }
+        }
+        chaptersByID = Dictionary(uniqueKeysWithValues: chapters.map { ($0.id, $0) })
         header.configure(manga: m, chapterCount: chapters.count)
         var snap = NSDiffableDataSourceSnapshot<Int, Int64>()
         snap.appendSections([0])
@@ -119,9 +135,11 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
         if tableView.isEditing { return }
         var items: [UIBarButtonItem] = [
             UIBarButtonItem(image: UIImage(systemName: "arrow.triangle.2.circlepath"), style: .plain, target: self, action: #selector(openTracking)),
-            UIBarButtonItem(title: "Download", image: UIImage(systemName: "arrow.down.circle"), primaryAction: nil, menu: downloadMenu()),
+            downloadsOnly
+                ? UIBarButtonItem(title: "Downloads", image: UIImage(systemName: "ellipsis.circle"), primaryAction: nil, menu: downloadsMenu())
+                : UIBarButtonItem(title: "Download", image: UIImage(systemName: "arrow.down.circle"), primaryAction: nil, menu: downloadMenu()),
         ]
-        let translators = (try? core.translators(mangaId: mangaID)) ?? []
+        let translators = downloadsOnly ? [] : ((try? core.translators(mangaId: mangaID)) ?? [])
         if translators.count > 1 {
             let current = manga?.translator
             let hasCurrent = current != nil && translators.contains { $0.name == current }
@@ -156,22 +174,40 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
 
     /// Chapter to resume: the oldest unread one (the list is newest-first).
     private func resumeChapter() -> StoredChapter? {
-        if let inProgress = chapters.filter({ !$0.read && $0.lastPageRead > 0 }).max(by: { $0.dateUpload > $1.dateUpload }) {
+        let list = readableChapters
+        if let inProgress = list.filter({ !$0.read && $0.lastPageRead > 0 }).max(by: { $0.dateUpload > $1.dateUpload }) {
             return inProgress
         }
-        return chapters.last(where: { !$0.read }) ?? chapters.first
+        return list.last(where: { !$0.read }) ?? list.first
+    }
+
+    /// Chapters that can be opened right now (offline: only the finished downloads).
+    private var readableChapters: [StoredChapter] {
+        downloadsOnly ? chapters.filter { downloadItems[$0.id]?.state == .completed } : chapters
+    }
+
+    private func openChapter(_ id: Int64) {
+        guard downloadsOnly else { presentReader(mangaID: mangaID, chapterID: id); return }
+        // Offline: the reader gets only the downloaded chapters; one that is still loading shows its progress.
+        guard downloadItems[id]?.state == .completed else {
+            if let item = downloadItems[id], item.state == .failed {
+                showError(VelvetError.Network(message: item.error ?? "The download failed."), title: "Download failed")
+            }
+            return
+        }
+        presentDownloadedReader(mangaID: mangaID, chapterID: id)
     }
 
     private func updateReadButton() {
-        readButton.isHidden = chapters.isEmpty || tableView.isEditing
+        readButton.isHidden = readableChapters.isEmpty || tableView.isEditing
         guard let ch = resumeChapter() else { return }
-        let started = chapters.contains { $0.read || $0.lastPageRead > 0 }
+        let started = readableChapters.contains { $0.read || $0.lastPageRead > 0 }
         readButton.setTitle(started ? "Continue · \(ch.name)" : "Start reading", for: .normal)
     }
 
     @objc private func continueReading() {
         guard let ch = resumeChapter() else { return }
-        presentReader(mangaID: mangaID, chapterID: ch.id)
+        openChapter(ch.id)
     }
 
     @objc private func refreshFromSource() {
@@ -211,7 +247,7 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
         if tableView.isEditing { updateSelectionBar(); return }
         tableView.deselectRow(at: indexPath, animated: true)
         guard let id = dataSource.itemIdentifier(for: indexPath) else { return }
-        presentReader(mangaID: mangaID, chapterID: id)
+        openChapter(id)
     }
 
     func tableView(_ tableView: UITableView, didDeselectRowAt indexPath: IndexPath) {
@@ -250,7 +286,14 @@ final class MangaDetailViewController: UIViewController, UITableViewDelegate {
             done(true)
         }
         readAbove.backgroundColor = .systemGray
-        return UISwipeActionsConfiguration(actions: [bookmark, readAbove])
+        guard downloadsOnly else { return UISwipeActionsConfiguration(actions: [bookmark, readAbove]) }
+        let finished = downloadItems[id]?.state == .completed
+        let remove = UIContextualAction(style: .destructive, title: finished ? "Delete" : "Cancel") { [weak self] _, _, done in
+            do { try core.downloadDelete(chapterId: id) } catch { self?.showError(error) }
+            self?.refreshDownloadStates()
+            done(true)
+        }
+        return UISwipeActionsConfiguration(actions: [remove, bookmark, readAbove])
     }
 }
 
@@ -404,6 +447,8 @@ extension MangaDetailViewController {
         let before = downloadSignature(downloadItems)
         loadDownloadStates()
         guard before != downloadSignature(downloadItems) else { return }
+        if downloadsOnly, Set(before.keys) != Set(downloadItems.keys) { reload(); return }
+        if downloadsOnly { updateReadButton() }
         var snap = dataSource.snapshot()
         snap.reconfigureItems(snap.itemIdentifiers)
         dataSource.apply(snap, animatingDifferences: false)
@@ -427,6 +472,44 @@ extension MangaDetailViewController {
         stack.alignment = .center
         stack.frame = CGRect(x: 0, y: 0, width: 20 + 2 + 36, height: 36)
         return stack
+    }
+
+    /// Menu of the page when it is opened from Downloads.
+    fileprivate func downloadsMenu() -> UIMenu {
+        let hasActive = downloadItems.values.contains { DownloadPresentation.isActive($0.state) || $0.state == .failed }
+        var actions: [UIMenuElement] = [
+            UIAction(title: "Select chapters…", image: UIImage(systemName: "checkmark.circle")) { [weak self] _ in self?.setSelecting(true) },
+        ]
+        if hasActive {
+            actions.append(UIAction(title: "Resume all", image: UIImage(systemName: "play")) { [weak self] _ in
+                guard let self else { return }
+                for i in self.downloadItems.values where i.state == .paused || i.state == .failed { try? core.downloadResume(chapterId: i.chapterId) }
+                self.refreshDownloadStates()
+            })
+            actions.append(UIAction(title: "Pause all", image: UIImage(systemName: "pause")) { [weak self] _ in
+                guard let self else { return }
+                for i in self.downloadItems.values where i.state == .queued || i.state == .downloading { try? core.downloadPause(chapterId: i.chapterId) }
+                self.refreshDownloadStates()
+            })
+        }
+        actions.append(UIAction(title: "Delete all downloads", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+            self?.confirmDeleteAllDownloads()
+        })
+        return UIMenu(children: actions)
+    }
+
+    private func confirmDeleteAllDownloads() {
+        let alert = UIAlertController(title: "Delete all downloads of “\(manga?.info.title ?? "this title")”?",
+                                      message: "The offline copies are removed from this device. The title stays in your library.",
+                                      preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(title: "Delete", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            do { try core.downloadsDeleteManga(mangaId: self.mangaID) } catch { self.showError(error) }
+            self.refreshDownloadStates()
+        })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.popoverPresentationController?.barButtonItem = navigationItem.rightBarButtonItems?.dropFirst().first
+        present(alert, animated: true)
     }
 
     fileprivate func downloadMenu() -> UIMenu {
@@ -458,7 +541,7 @@ extension MangaDetailViewController {
     fileprivate func setSelecting(_ on: Bool) {
         guard on != tableView.isEditing else { return }
         tableView.setEditing(on, animated: true)
-        readButton.isHidden = on || chapters.isEmpty
+        readButton.isHidden = on || readableChapters.isEmpty
         navigationController?.setToolbarHidden(!on, animated: true)
         if on {
             navigationItem.rightBarButtonItems = [UIBarButtonItem(title: "Done", style: .done, target: self, action: #selector(finishSelecting))]

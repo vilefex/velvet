@@ -29,6 +29,7 @@ jobs:
           cargo build -p velvet-core
           cargo run -q -p uniffi-bindgen -- generate --library target/debug/libvelvet_core.a --language swift --out-dir build/bindings
           grep -q "func trackerBeginAuth" build/bindings/velvet_core.swift
+          grep -q "func trackerProvisionClient" build/bindings/velvet_core.swift
           grep -q "func downloadChapters" build/bindings/velvet_core.swift
           grep -q "func createBackup" build/bindings/velvet_core.swift
           grep -q "func searchFiltered" build/bindings/velvet_core.swift

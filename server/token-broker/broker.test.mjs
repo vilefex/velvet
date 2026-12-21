@@ -32,7 +32,7 @@ test("adds the client secret server-side and relays the answer", async () => {
     const res = await fetch(`${base}/shikimori/token`, form({ grant_type: "authorization_code", client_id: "shiki-id", code: "abc", redirect_uri: "velvet://auth/shikimori" }));
     assert.equal(res.status, 200);
     assert.equal((await res.json()).access_token, "t");
-    assert.equal(calls[0].url, "https://shikimori.one/oauth/token");
+    assert.equal(calls[0].url, "https://shikimori.io/oauth/token");
     const sent = new URLSearchParams(calls[0].init.body);
     assert.equal(sent.get("client_secret"), "shiki-secret");
     assert.equal(sent.get("code"), "abc");

@@ -160,8 +160,16 @@ pub trait Tracker: Send + Sync {
     fn default_client(&self) -> Option<ClientConfig> {
         None
     }
-    /// The service's own sign-in page, for services with [`TrackerAuthKind::WebSession`].
+    /// The service's own sign-in page. Used by services with [`TrackerAuthKind::WebSession`] and, as a
+    /// fallback, by OAuth services that can also take over the session of their website (Hikka, MangaBaka)
+    /// when the build has no registered application for them.
     fn web_login_url(&self) -> Option<String> {
+        None
+    }
+    /// Services whose website lets the signed-in user register an OAuth application of their own (AniList,
+    /// MyAnimeList). When the build ships no application, the app signs in on this page, registers one for
+    /// the user's account and stores its public client ID ([`TrackingManager::provision_client`]).
+    fn provision_url(&self) -> Option<String> {
         None
     }
     fn authorize_url(&self, _cfg: &ClientConfig, _redirect: &str, _state: &str, _verifier: &str) -> Result<String> {
@@ -216,6 +224,10 @@ pub struct TrackerInfo {
     pub unavailable_reason: Option<String>,
     pub redirect_uri: String,
     pub accounts: Vec<TrackerAccount>,
+    /// The build has no application for this service, but the user can create one on the service's own
+    /// website (see [`Tracker::provision_url`]). Sign-in then starts at `provision_url`.
+    pub needs_provisioning: bool,
+    pub provision_url: Option<String>,
 }
 
 /// The public identifier of Velvet's own OAuth application on a service, supplied by the build.
@@ -416,8 +428,16 @@ impl TrackingManager {
         self.vault.put(&client_key(service), &serde_json::to_string(&cfg)?)
     }
 
-    /// `None` when sign-in can start, otherwise why it cannot.
-    fn unavailable(&self, t: &Arc<dyn Tracker>, cfg: &ClientConfig) -> Option<String> {
+    /// `true` when the service is signed in on its website and the session of the site is taken over:
+    /// always for [`TrackerAuthKind::WebSession`], and as a fallback for OAuth services that offer a web
+    /// sign-in page while the build has no (complete) application for them.
+    fn web_session_mode(&self, t: &Arc<dyn Tracker>, cfg: &ClientConfig) -> bool {
+        t.auth_kind() == TrackerAuthKind::WebSession
+            || (t.web_login_url().is_some() && self.oauth_missing(t, cfg).is_some())
+    }
+
+    /// `Some(reason)` when the OAuth application (client ID / token broker) is missing in this build.
+    fn oauth_missing(&self, t: &Arc<dyn Tracker>, cfg: &ClientConfig) -> Option<String> {
         if t.needs_client_id() && cfg.client_id.is_empty() {
             return Some(format!(
                 "This build of Velvet has no registered {} application (see docs/TRACKER_APPS.md).",
@@ -433,23 +453,57 @@ impl TrackingManager {
         None
     }
 
+    /// The application has to be created on the service's website first.
+    fn needs_provisioning(&self, t: &Arc<dyn Tracker>, cfg: &ClientConfig) -> bool {
+        t.provision_url().is_some() && t.needs_client_id() && cfg.client_id.is_empty()
+    }
+
+    /// `None` when sign-in can start, otherwise why it cannot.
+    fn unavailable(&self, t: &Arc<dyn Tracker>, cfg: &ClientConfig) -> Option<String> {
+        if self.web_session_mode(t, cfg) || self.needs_provisioning(t, cfg) {
+            return None;
+        }
+        self.oauth_missing(t, cfg)
+    }
+
     pub fn services(&self) -> Result<Vec<TrackerInfo>> {
         let mut list = Vec::new();
         for t in self.trackers.values() {
             let cfg = self.client(t.id()).unwrap_or_default();
             let reason = self.unavailable(t, &cfg);
+            let provisioning = self.needs_provisioning(t, &cfg);
             list.push(TrackerInfo {
                 id: t.id().to_string(),
                 name: t.name().to_string(),
-                auth: t.auth_kind(),
+                auth: if self.web_session_mode(t, &cfg) {
+                    TrackerAuthKind::WebSession
+                } else {
+                    t.auth_kind()
+                },
                 available: reason.is_none(),
                 unavailable_reason: reason,
                 redirect_uri: redirect_uri(t.id()),
                 accounts: self.db.accounts(Some(t.id()))?,
+                needs_provisioning: provisioning,
+                provision_url: if provisioning { t.provision_url() } else { None },
             });
         }
         list.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(list)
+    }
+
+    /// Stores the public client ID of the application that was created for the user on the service's website
+    /// (AniList, MyAnimeList). Afterwards the regular OAuth sign-in works for that service.
+    pub fn provision_client(&self, service: &str, client_id: &str) -> Result<()> {
+        let t = self.tracker(service)?;
+        if t.provision_url().is_none() {
+            return Err(VelvetError::Auth(format!("{} needs no application", t.name())));
+        }
+        let id = client_id.trim();
+        if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(VelvetError::Auth("the service returned an unusable client ID".into()));
+        }
+        self.set_client(service, id, "")
     }
 
     // --------------------------------------------------------------- sign-in
@@ -468,23 +522,26 @@ impl TrackingManager {
     /// [`complete_web_session`](Self::complete_web_session).
     pub fn begin_auth(&self, service: &str) -> Result<AuthRequest> {
         let t = self.tracker(service)?;
-        match t.auth_kind() {
-            TrackerAuthKind::Password => {
-                return Err(VelvetError::Auth(format!("{} uses a username and password", t.name())))
-            }
-            TrackerAuthKind::WebSession => {
-                let url = t
-                    .web_login_url()
-                    .ok_or_else(|| VelvetError::Auth(format!("{} has no sign-in page", t.name())))?;
-                return Ok(AuthRequest {
-                    url,
-                    callback_scheme: String::new(),
-                    state: String::new(),
-                });
-            }
-            _ => {}
-        }
         let cfg = self.client(service)?;
+        if t.auth_kind() == TrackerAuthKind::Password {
+            return Err(VelvetError::Auth(format!("{} uses a username and password", t.name())));
+        }
+        if self.web_session_mode(&t, &cfg) {
+            let url = t
+                .web_login_url()
+                .ok_or_else(|| VelvetError::Auth(format!("{} has no sign-in page", t.name())))?;
+            return Ok(AuthRequest {
+                url,
+                callback_scheme: String::new(),
+                state: String::new(),
+            });
+        }
+        if self.needs_provisioning(&t, &cfg) {
+            return Err(VelvetError::Auth(format!(
+                "There is no registered {} application yet: sign in on the website once so Velvet can create one for your account.",
+                t.name()
+            )));
+        }
         self.check_client(&t, &cfg)?;
         let state = random_token(32);
         let verifier = random_token(64);
@@ -553,15 +610,14 @@ impl TrackingManager {
         expires_in: Option<i64>,
     ) -> Result<TrackerAccount> {
         let t = self.tracker(service)?;
-        if t.auth_kind() != TrackerAuthKind::WebSession {
+        let cfg = self.client(service)?;
+        if !self.web_session_mode(&t, &cfg) {
             return Err(VelvetError::Auth(format!("{} uses its OAuth sign-in page", t.name())));
         }
         let token = token.trim();
         if token.is_empty() {
             return Err(VelvetError::Auth("the website has not created a session yet".into()));
         }
-        let cfg = self.client(service)?;
-        self.check_client(&t, &cfg)?;
         let input = LoginInput {
             token: Some(token.to_string()),
             refresh_token: refresh_token.filter(|r| !r.trim().is_empty()),

@@ -59,7 +59,7 @@ final class DownloadsViewController: CoverGridViewController {
 
     override func didSelect(item: CoverItem) {
         guard let id = Int64(item.id) else { return }
-        navigationController?.pushViewController(DownloadedMangaViewController(mangaID: id), animated: true)
+        navigationController?.pushViewController(MangaDetailViewController(mangaID: id, downloadsOnly: true), animated: true)
     }
 
     // MARK: Menu

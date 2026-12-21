@@ -721,10 +721,17 @@ async fn services_are_available_when_the_build_registered_its_applications() {
     // a build without registered applications: only the services that need none can connect
     assert!(find(&fx, "kitsu").available);
     assert!(find(&fx, "mangaupdates").available);
+    // MyAnimeList / AniList can still connect: the user's own application is created on the website first
     let mal = find(&fx, "myanimelist");
-    assert!(!mal.available);
-    assert!(mal.unavailable_reason.unwrap().contains("MyAnimeList"));
+    assert!(mal.available && mal.needs_provisioning);
+    assert!(mal.provision_url.unwrap().contains("apiconfig"));
     assert!(matches!(fx.mgr.begin_auth("myanimelist"), Err(VelvetError::Auth(_))));
+    // Hikka / MangaBaka fall back to the session of their website
+    for id in ["hikka", "mangabaka"] {
+        let s = find(&fx, id);
+        assert!(s.available && !s.needs_provisioning, "{id}");
+        assert_eq!(s.auth, TrackerAuthKind::WebSession, "{id}");
+    }
 
     // public client IDs from the build are enough for PKCE / implicit services; the user types nothing
     fx.mgr.configure_apps(
@@ -955,4 +962,83 @@ async fn website_sessions_are_verified_before_they_are_taken_over() {
 fn shikimori_uses_its_current_domain() {
     // shikimori.one answers every request with a 301 to shikimori.io, which would drop POSTed token requests.
     assert_eq!(Endpoints::production().shikimori, "https://shikimori.io");
+}
+
+#[tokio::test]
+async fn hikka_and_mangabaka_sign_in_with_the_website_session_when_the_build_has_no_application() {
+    let server = serve(|r| {
+        let path = r.path.split('?').next().unwrap().to_string();
+        match (r.method.as_str(), path.as_str()) {
+            ("GET", "/hikka-api/user/me") if r.headers.get("auth").map(String::as_str) == Some("hk-cookie") => {
+                MockResponse::json(json!({"reference": "ref-9", "username": "hikka-web"}))
+            }
+            ("GET", "/mangabaka-api/v1/my/profile")
+                if r.headers.get("x-api-key").map(String::as_str) == Some("mb-pat") =>
+            {
+                MockResponse::json(json!({"data": {"id": "u9", "nickname": "baka-web"}}))
+            }
+            ("GET", _) => MockResponse::status(401, "{}"),
+            _ => MockResponse::status(500, "unexpected"),
+        }
+    })
+    .await;
+    let fx = fixture(&server);
+
+    for (id, host) in [("hikka", "hikka"), ("mangabaka", "mangabaka")] {
+        let req = fx.mgr.begin_auth(id).unwrap();
+        assert!(req.url.ends_with("/login") && req.url.contains(host), "{}", req.url);
+        assert_eq!(req.callback_scheme, "");
+    }
+    assert!(fx.mgr.complete_web_session("hikka", "wrong", None, None).await.is_err());
+    assert!(fx
+        .mgr
+        .complete_web_session("mangabaka", "mb-wrong", None, None)
+        .await
+        .is_err());
+    assert!(fx.mgr.accounts(None).unwrap().is_empty());
+
+    let h = fx
+        .mgr
+        .complete_web_session("hikka", "hk-cookie", None, None)
+        .await
+        .unwrap();
+    assert_eq!((h.user_id.as_str(), h.username.as_str()), ("ref-9", "hikka-web"));
+    let m = fx
+        .mgr
+        .complete_web_session("mangabaka", "mb-pat", None, None)
+        .await
+        .unwrap();
+    assert_eq!((m.user_id.as_str(), m.username.as_str()), ("u9", "baka-web"));
+
+    // With the build's application the regular OAuth sign-in is used again.
+    fx.mgr.configure_apps(vec![app("mangabaka", "mb")], "");
+    let req = fx.mgr.begin_auth("mangabaka").unwrap();
+    assert_eq!(req.callback_scheme, "velvet");
+}
+
+#[tokio::test]
+async fn anilist_and_myanimelist_register_an_application_for_the_signed_in_user() {
+    let server = serve(|_| MockResponse::status(500, "unused")).await;
+    let fx = fixture(&server);
+    let find = |fx: &Fixture, id: &str| fx.mgr.services().unwrap().into_iter().find(|s| s.id == id).unwrap();
+
+    for id in ["anilist", "myanimelist"] {
+        let s = find(&fx, id);
+        assert!(s.available && s.needs_provisioning, "{id}");
+        assert!(s.provision_url.is_some(), "{id}");
+        assert!(matches!(fx.mgr.begin_auth(id), Err(VelvetError::Auth(m)) if m.contains("registered")));
+    }
+    assert!(fx.mgr.provision_client("anilist", "  ").is_err());
+    assert!(fx.mgr.provision_client("anilist", "bad id&x").is_err());
+    assert!(fx.mgr.provision_client("kitsu", "123").is_err());
+
+    fx.mgr.provision_client("anilist", "31337").unwrap();
+    fx.mgr
+        .provision_client("myanimelist", "0123456789abcdef0123456789abcdef")
+        .unwrap();
+    for id in ["anilist", "myanimelist"] {
+        let s = find(&fx, id);
+        assert!(s.available && !s.needs_provisioning, "{id}");
+        assert!(fx.mgr.begin_auth(id).unwrap().url.contains("client_id="), "{id}");
+    }
 }

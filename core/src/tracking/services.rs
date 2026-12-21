@@ -222,6 +222,15 @@ impl MangaBaka {
         }
     }
 
+    /// Personal access tokens (`mb-...`, created on the website) go into `x-api-key`, OAuth tokens are bearers.
+    fn auth(s: &Session) -> Vec<(&'static str, String)> {
+        if s.access_token.starts_with("mb-") {
+            vec![("x-api-key", s.access_token.clone())]
+        } else {
+            bearer(s)
+        }
+    }
+
     fn status_to(s: TrackStatus) -> &'static str {
         match s {
             TrackStatus::Reading => "reading",
@@ -292,6 +301,9 @@ impl Tracker for MangaBaka {
     fn auth_kind(&self) -> TrackerAuthKind {
         TrackerAuthKind::OAuthCode
     }
+    fn web_login_url(&self) -> Option<String> {
+        Some(format!("{}/login", self.site))
+    }
     fn authorize_url(&self, cfg: &ClientConfig, redirect: &str, state: &str, verifier: &str) -> Result<String> {
         authorize(
             &format!("{}/auth/oauth2/authorize", self.site),
@@ -307,6 +319,31 @@ impl Tracker for MangaBaka {
         )
     }
     async fn login(&self, cfg: &ClientConfig, input: &LoginInput) -> Result<Session> {
+        // Web sign-in: the app minted a personal access token (`mb-...`) with the website session.
+        if let Some(token) = input.token.clone() {
+            let mut session = Session {
+                access_token: token,
+                ..Default::default()
+            };
+            let r = send_raw(
+                &self.http,
+                "GET",
+                &format!("{}/v1/my/profile", self.api),
+                &Self::auth(&session),
+                None,
+            )
+            .await?;
+            if matches!(r.status, 401 | 403) {
+                return Err(VelvetError::Auth("MangaBaka rejected the access token".into()));
+            }
+            let profile = util::check(r)?.json()?["data"].clone();
+            session.user_id = str_of(&profile["id"]);
+            session.username = opt_str(&profile["preferred_username"])
+                .or_else(|| opt_str(&profile["nickname"]))
+                .or_else(|| opt_str(&profile["username"]))
+                .unwrap_or_else(|| session.user_id.clone());
+            return Ok(session);
+        }
         let code = input
             .code
             .clone()
@@ -329,7 +366,7 @@ impl Tracker for MangaBaka {
             &self.http,
             "GET",
             &format!("{}/v1/my/profile", self.api),
-            &bearer(&session),
+            &Self::auth(&session),
             None,
         )
         .await?;
@@ -359,7 +396,7 @@ impl Tracker for MangaBaka {
     }
     async fn search(&self, s: &Session, query: &str) -> Result<Vec<TrackSearchResult>> {
         let url = format!("{}/v1/series/search?q={}&type_not=novel", self.api, enc(query));
-        let v = send(&self.http, "GET", &url, &bearer(s), None).await?.json()?;
+        let v = send(&self.http, "GET", &url, &Self::auth(s), None).await?.json()?;
         Ok(v["data"]
             .as_array()
             .map(|a| a.iter().map(|i| self.result_of(i)).collect())
@@ -370,7 +407,7 @@ impl Tracker for MangaBaka {
             &self.http,
             "GET",
             &format!("{}/v1/my/library/{id}", self.api),
-            &bearer(s),
+            &Self::auth(s),
             None,
         )
         .await?;
@@ -383,7 +420,7 @@ impl Tracker for MangaBaka {
             &self.http,
             "GET",
             &format!("{}/v1/series/{id}", self.api),
-            &bearer(s),
+            &Self::auth(s),
             None,
         )
         .await?;
@@ -418,7 +455,7 @@ impl Tracker for MangaBaka {
             &self.http,
             method,
             &format!("{}/v1/my/library/{id}", self.api),
-            &json_headers(bearer(s)),
+            &json_headers(Self::auth(s)),
             Some(body.to_string()),
         )
         .await?;
@@ -485,6 +522,10 @@ impl Tracker for MyAnimeList {
     }
     fn auth_kind(&self) -> TrackerAuthKind {
         TrackerAuthKind::OAuthCode
+    }
+    /// Without a registered application the user creates one on myanimelist.net (Profile → API) while signed in.
+    fn provision_url(&self) -> Option<String> {
+        Some(format!("{}/login.php?from=%2Fapiconfig", self.auth))
     }
     fn authorize_url(&self, cfg: &ClientConfig, redirect: &str, state: &str, verifier: &str) -> Result<String> {
         // MAL only supports the `plain` PKCE method: the challenge is the verifier itself.
@@ -702,6 +743,10 @@ impl Tracker for AniList {
     }
     fn auth_kind(&self) -> TrackerAuthKind {
         TrackerAuthKind::OAuthImplicit
+    }
+    /// Without a registered application the user creates one on anilist.co (Settings → Developer) while signed in.
+    fn provision_url(&self) -> Option<String> {
+        Some(format!("{}/login", self.site))
     }
     fn authorize_url(&self, cfg: &ClientConfig, _redirect: &str, state: &str, _verifier: &str) -> Result<String> {
         // The redirect URL is the one registered for the client; AniList does not accept the parameter.
@@ -1744,6 +1789,9 @@ impl Tracker for Hikka {
     fn needs_client_secret(&self) -> bool {
         true
     }
+    fn web_login_url(&self) -> Option<String> {
+        Some(format!("{}/login", self.site))
+    }
     /// `client_id` is the client *reference* of the application registered on hikka.io.
     fn authorize_url(&self, cfg: &ClientConfig, _redirect: &str, _state: &str, _verifier: &str) -> Result<String> {
         authorize(
@@ -1752,6 +1800,31 @@ impl Tracker for Hikka {
         )
     }
     async fn login(&self, cfg: &ClientConfig, input: &LoginInput) -> Result<Session> {
+        // Web sign-in: hikka.io keeps the user's own API token in its `auth` cookie.
+        if let Some(token) = input.token.clone() {
+            let mut session = Session {
+                access_token: token,
+                ..Default::default()
+            };
+            let r = send_raw(
+                &self.http,
+                "GET",
+                &format!("{}/user/me", self.api),
+                &Self::headers(&session),
+                None,
+            )
+            .await?;
+            if matches!(r.status, 400 | 401 | 403 | 404) {
+                return Err(VelvetError::Auth("Hikka rejected the session".into()));
+            }
+            let me = util::check(r)?.json()?;
+            session.user_id = str_of(&me["reference"]);
+            session.username = str_of(&me["username"]);
+            if session.user_id.is_empty() {
+                return Err(VelvetError::Auth("Hikka returned no profile for the session".into()));
+            }
+            return Ok(session);
+        }
         let reference = input
             .reference
             .clone()

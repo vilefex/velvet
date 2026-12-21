@@ -60,7 +60,13 @@ final class TrackingAndCoreTests: XCTestCase {
         // services without an OAuth application work out of the box
         XCTAssertTrue(try service("kitsu").available)
         XCTAssertTrue(try service("mangaupdates").available)
-        XCTAssertFalse(try service("anilist").available)
+        // Hikka / MangaBaka take over the session of their website, AniList / MyAnimeList register an application
+        // for the user's account on their website
+        XCTAssertEqual(try service("hikka").auth, .webSession)
+        XCTAssertEqual(try service("mangabaka").auth, .webSession)
+        XCTAssertTrue(try service("anilist").available)
+        XCTAssertTrue(try service("anilist").needsProvisioning)
+        XCTAssertNotNil(try service("myanimelist").provisionUrl)
         XCTAssertThrowsError(try core.trackerBeginAuth(service: "anilist"))
 
         let apps = ["mangabaka", "myanimelist", "anilist", "shikimori", "bangumi", "hikka"].map { TrackerApp(service: $0, clientId: "public-\($0)") }

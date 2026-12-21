@@ -355,6 +355,12 @@ impl VelvetCore {
         self.tracking.configure_apps(apps, &token_broker);
     }
 
+    /// Stores the public client ID of the OAuth application that was created for the signed-in user on the
+    /// service's own website (AniList, MyAnimeList; see `TrackerInfo.needs_provisioning`).
+    pub fn tracker_provision_client(&self, service: String, client_id: String) -> Result<()> {
+        self.tracking.provision_client(&service, &client_id)
+    }
+
     pub fn tracker_begin_auth(&self, service: String) -> Result<AuthRequest> {
         self.tracking.begin_auth(&service)
     }

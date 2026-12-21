@@ -25,8 +25,10 @@ matches, existing progress imported). The user never enters an application ID, s
   from `ios/Config/TrackerApps.xcconfig` / CI secrets and handed to the core at launch
   (`configureTrackerApps`). Client *secrets* are never part of the app: Shikimori, Bangumi and Hikka exchange and
   refresh tokens through the stateless [token broker](../server/token-broker/README.md), which adds the secret
-  server-side. How to register the applications: [TRACKER_APPS.md](TRACKER_APPS.md). A service whose application is not
-  registered in a given build shows *Not available in this build* with the reason instead of asking the user for data.
+  server-side. How to register the applications: [TRACKER_APPS.md](TRACKER_APPS.md). Without a registered
+  application every service still connects through the service's own website (Hikka: the site's token, MangaBaka: a
+  personal access token created with the site session, AniList / MyAnimeList: an application created for the user's
+  account on the site); only Shikimori and Bangumi need the registered application plus the broker.
 * **Security of the flow.** The core generates `state` and the PKCE verifier per attempt, accepts a callback only for
   an attempt it started (once), rejects a missing or different `state`, and surfaces provider errors.
 * **Tokens** are stored only in the iOS Keychain (`KeychainSecretStore` implements the core's `SecretStore`).
@@ -75,8 +77,9 @@ table) drives one worker (one chapter at a time, four pages in parallel).
 * **Library.** The *Downloads* tab lists the titles that have downloaded chapters or downloads in progress
   (`downloads_library`): cover, full title, chapter count and state. Cards are keyed by the stored title row
   (`source_id` + url), so two editions with the same name from different sources stay separate. A card opens the
-  title's downloads in chapter-list order (`manga_downloads`) with progress, delete per chapter and for the whole title;
-  *Queue* shows everything that is not finished.
+  regular title page (`MangaDetailViewController(downloadsOnly: true)`: same header, rows, gestures and tracking
+  button) limited to the chapters that are downloaded or downloading, with progress, delete per chapter (swipe) and for
+  the whole title (menu); finished chapters are read offline. *Queue* shows everything that is not finished.
 * **Reading.** A downloaded chapter opens in the regular reader (`downloaded_chapters` supplies the chapter list so
   previous / next move between chapters on the device). `chapter_pages` serves a completely downloaded chapter as
   `file://` pages and `fetch_image` resolves only paths inside the downloads directory, so reading, covers and page

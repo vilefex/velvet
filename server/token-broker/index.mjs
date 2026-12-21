@@ -18,7 +18,7 @@ import http from "node:http";
 import { pathToFileURL } from "node:url";
 
 const UPSTREAM = {
-  shikimori: { url: "https://shikimori.one/oauth/token", kind: "form" },
+  shikimori: { url: "https://shikimori.io/oauth/token", kind: "form" },
   bangumi: { url: "https://bgm.tv/oauth/access_token", kind: "form" },
   hikka: { url: "https://api.hikka.io/auth/token", kind: "json" },
 };
