@@ -2,9 +2,10 @@
   "id": "ru.remanga",
   "name": "Remanga",
   "lang": "ru",
-  "version": 1,
+  "version": 2,
   "base_url": "https://remanga.org",
   "kind": "js",
   "entry": "source.js",
-  "supports_latest": true
+  "supports_latest": true,
+  "domains": ["remanga.org", "xn--80aaig9ahr.xn--c1avg"]
 }

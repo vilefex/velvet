@@ -153,3 +153,9 @@ function pageList(chapterUrl) {
   var host = data.host;
   return (data.images || []).map(function (f) { return "https://" + host + "/comix/" + f; });
 }
+
+// A title link picked from a page ("import from this page"); returns the title's key or null.
+function linkToUrl(href) {
+  var m = /^https?:\/\/[^\/]+(\/\d+-[^\/?#]+\.html)(?:[?#].*)?$/i.exec(href);
+  return m ? m[1] : null;
+}

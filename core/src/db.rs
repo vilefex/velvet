@@ -237,6 +237,33 @@ impl Database {
         Ok(id)
     }
 
+    /// `(id, favorite)` of a stored title.
+    pub fn find_manga(&self, source_id: &str, url: &str) -> Result<Option<(i64, bool)>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT id, favorite FROM manga WHERE source_id = ?1 AND url = ?2",
+                params![source_id, url],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?)
+    }
+
+    /// Adds a title to a category (created when missing) without touching its other categories.
+    pub fn add_to_category(&self, manga_id: i64, name: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO category (name, sort) VALUES (?1, COALESCE((SELECT MAX(sort) + 1 FROM category), 0))",
+            params![name],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO manga_category (manga_id, category_id)
+             SELECT ?1, id FROM category WHERE name = ?2",
+            params![manga_id, name],
+        )?;
+        Ok(())
+    }
+
     pub fn get_manga(&self, id: i64) -> Result<StoredManga> {
         let conn = self.lock();
         conn.query_row(

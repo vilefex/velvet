@@ -7,6 +7,7 @@
 pub mod backup;
 pub mod cache;
 pub mod db;
+pub mod domain;
 pub mod downloads;
 pub mod error;
 pub mod filters;
@@ -52,6 +53,74 @@ uniffi::setup_scaffolding!();
 const IMAGE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const UPDATE_CONCURRENCY: usize = 4;
 const PREFETCH_CONCURRENCY: usize = 3;
+
+/// What an extension's account script returns.
+#[derive(serde::Deserialize)]
+struct AccountData {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    lists: Vec<AccountList>,
+}
+
+#[derive(serde::Deserialize)]
+struct AccountList {
+    name: String,
+    items: Vec<ImportItem>,
+}
+
+/// Puts titles of one account list into the library. Titles already stored keep their details.
+fn import_list(
+    db: &Database,
+    source_id: &str,
+    list: &str,
+    items: &[ImportItem],
+    summary: &mut ImportSummary,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<()> {
+    let list = list.trim();
+    let mut used = false;
+    for item in items.iter().filter(|i| !i.url.trim().is_empty()) {
+        let (id, favorite) = match db.find_manga(source_id, &item.url)? {
+            Some(found) => found,
+            None => {
+                let title = item.title.trim();
+                let id = db.upsert_manga(&MangaInfo {
+                    source_id: source_id.to_string(),
+                    url: item.url.clone(),
+                    title: if title.is_empty() {
+                        item.url.clone()
+                    } else {
+                        title.to_string()
+                    },
+                    cover_url: item.cover_url.clone(),
+                    ..Default::default()
+                })?;
+                (id, false)
+            }
+        };
+        if !favorite {
+            db.set_favorite(id, true, now_ms())?;
+        }
+        if seen.insert(item.url.clone()) {
+            if favorite {
+                summary.existing += 1;
+            } else {
+                summary.added += 1;
+            }
+        }
+        if !list.is_empty() {
+            db.add_to_category(id, list)?;
+            used = true;
+        }
+    }
+    if used {
+        summary.lists += 1;
+    }
+    Ok(())
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -211,6 +280,53 @@ impl VelvetCore {
 
     pub fn remove_extension(&self, id: String) -> Result<()> {
         self.extensions.remove(&id)
+    }
+
+    // ------------------------------------------------- source domain & account
+
+    /// Switches a source to another domain; `None` or the manifest's own domain restores the default.
+    pub fn set_source_domain(&self, source_id: String, domain: Option<String>) -> Result<()> {
+        let info = self.extensions.get(&source_id)?.info();
+        let value = match domain.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            Some(input) => {
+                let host = domain::normalize(input)
+                    .ok_or_else(|| VelvetError::Extension(format!("`{input}` is not a domain")))?;
+                (domain::host_of(&info.default_base_url).as_ref() != Some(&host)).then_some(host)
+            }
+            None => None,
+        };
+        self.filter_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&source_id);
+        self.set_setting(domain::setting_key(&source_id), value)
+    }
+
+    /// Imports what the extension's account script returned (JSON).
+    pub fn import_account(&self, source_id: String, json: String) -> Result<ImportSummary> {
+        self.extensions.get(&source_id)?;
+        let data: AccountData = serde_json::from_str(&json)?;
+        if let Some(message) = data.error {
+            return Err(VelvetError::Extension(message));
+        }
+        let mut summary = ImportSummary {
+            username: data.username,
+            ..Default::default()
+        };
+        let mut seen = Default::default();
+        for list in &data.lists {
+            import_list(&self.db, &source_id, &list.name, &list.items, &mut summary, &mut seen)?;
+        }
+        Ok(summary)
+    }
+
+    /// Adds titles picked from a page to the library, optionally into the category `list`.
+    pub fn import_items(&self, source_id: String, list: String, items: Vec<ImportItem>) -> Result<ImportSummary> {
+        self.extensions.get(&source_id)?;
+        let mut summary = ImportSummary::default();
+        let mut seen = Default::default();
+        import_list(&self.db, &source_id, &list, &items, &mut summary, &mut seen)?;
+        Ok(summary)
     }
 
     // --------------------------------------------------------------- library
@@ -549,6 +665,16 @@ impl VelvetCore {
         self.extensions.get(&source_id)?.search(&query, page).await
     }
 
+    /// Script that reads the account's lists inside the signed-in page, if the source has one.
+    pub async fn account_script(&self, source_id: String) -> Result<Option<String>> {
+        self.extensions.get(&source_id)?.account_script().await
+    }
+
+    /// Which of the page's links are titles of this source.
+    pub async fn resolve_links(&self, source_id: String, links: Vec<PageLink>) -> Result<Vec<ImportItem>> {
+        self.extensions.get(&source_id)?.resolve_links(&links).await
+    }
+
     /// Refreshes details and chapter list of a stored manga. Returns the
     /// number of newly discovered chapters.
     pub async fn refresh_manga(&self, manga_id: i64) -> Result<u32> {
@@ -842,6 +968,40 @@ async fn refresh_manga(db: Arc<Database>, ext: Arc<ExtensionManager>, manga_id: 
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn account_lists_become_library_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = VelvetCore::new(
+            dir.path().join("data").display().to_string(),
+            dir.path().join("cache").display().to_string(),
+        )
+        .unwrap();
+        core.install_extension(
+            r#"{"id":"t.src","name":"T","lang":"en","base_url":"https://t.test","kind":"js","domains":["t.test","t.example"]}"#.into(),
+            b"function popularManga(){return {mangas:[]}}".to_vec(),
+        )
+        .unwrap();
+        let json = r#"{"username":"me","lists":[
+            {"name":"Reading","items":[{"url":"/a","title":"A"},{"url":"/b","title":"B"}]},
+            {"name":"Favourite","items":[{"url":"/a","title":"ignored"}]}]}"#;
+        let first = core.import_account("t.src".into(), json.into()).unwrap();
+        assert_eq!((first.added, first.existing, first.lists), (2, 0, 2));
+        let again = core.import_account("t.src".into(), json.into()).unwrap();
+        assert_eq!((again.added, again.existing), (0, 2));
+        assert_eq!(core.library(None).unwrap().len(), 2);
+        assert_eq!(core.categories().unwrap().len(), 2);
+        assert!(core
+            .import_account("t.src".into(), r#"{"error":"not signed in"}"#.into())
+            .is_err());
+
+        core.set_source_domain("t.src".into(), Some("https://T.example/x".into()))
+            .unwrap();
+        assert_eq!(core.sources()[0].base_url, "https://t.example");
+        core.set_source_domain("t.src".into(), Some("t.test".into())).unwrap();
+        assert_eq!(core.sources()[0].base_url, "https://t.test");
+        assert!(core.set_source_domain("t.src".into(), Some("nonsense".into())).is_err());
+    }
 
     #[test]
     fn core_boots_and_persists() {

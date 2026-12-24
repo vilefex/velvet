@@ -226,3 +226,9 @@ function pageList(chapterId) {
   return (r.pages || []).slice().sort(function (a, b) { return a.index - b.index; })
     .map(function (p) { return p.image; });
 }
+
+// A title link picked from a page ("import from this page"); returns the title's key or null.
+function linkToUrl(href) {
+  var m = /^https?:\/\/([^\/]+)\/(?:content|book|books)\/([a-z0-9_-]+)\/?(?:[?#].*)?$/i.exec(href);
+  return m ? (/puremanga/.test(m[1]) ? PM : "") + m[2] : null;
+}

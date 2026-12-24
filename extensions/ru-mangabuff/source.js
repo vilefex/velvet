@@ -177,3 +177,9 @@ function pageList(chapterUrl) {
     return abs(i.attrs["data-src"] || i.attrs.src);
   }).filter(Boolean);
 }
+
+// A title link picked from a page ("import from this page"); returns the title's key or null.
+function linkToUrl(href) {
+  var m = /^https?:\/\/[^\/]+(\/manga\/[a-z0-9_-]+)\/?(?:[?#].*)?$/i.exec(href);
+  return m ? m[1] : null;
+}

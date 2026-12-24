@@ -2,9 +2,10 @@
   "id": "en.weebcentral",
   "name": "Weeb Central",
   "lang": "en",
-  "version": 1,
+  "version": 2,
   "base_url": "https://weebcentral.com",
   "kind": "js",
   "entry": "source.js",
-  "supports_latest": true
+  "supports_latest": true,
+  "domains": ["weebcentral.com"]
 }

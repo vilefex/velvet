@@ -2,9 +2,11 @@
   "id": "ru.readmanga",
   "name": "ReadManga",
   "lang": "ru",
-  "version": 3,
+  "version": 4,
   "base_url": "https://a.zazaza.me",
   "kind": "js",
   "entry": "source.js",
-  "supports_latest": true
+  "supports_latest": true,
+  "domains": ["a.zazaza.me", "1.readmanga.club", "readmanga.live", "1.readmanga.io"],
+  "icon": "https://a.zazaza.me/favicon.ico"
 }

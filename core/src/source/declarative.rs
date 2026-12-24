@@ -347,6 +347,9 @@ mod tests {
             base_url: server.base.clone(),
             kind: "declarative".into(),
             supports_latest: false,
+            default_base_url: "https://x.test".into(),
+            domains: Vec::new(),
+            icon_url: None,
         };
         let http = Arc::new(HttpClient::new(std::time::Duration::ZERO).unwrap());
         let source = DeclarativeSource::new(info, rules, http);

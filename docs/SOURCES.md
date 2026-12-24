@@ -33,3 +33,21 @@ Velvet ships no content: use these only where the sites' terms allow it.
 * **InkStory images** – `static.inuko.me` files with an `x` at index 14 of the UUID name are de-obfuscated
   (repeating XOR key) while they are downloaded.
 * **Translators** – see *Translators (`alt`)* in `EXTENSIONS.md`.
+
+## Source settings (gear)
+
+Every source has a gear in its top right corner:
+
+* **Domain** - one of the manifest's `domains` or a custom one. The core rewrites the extension's hosts
+  (sub-domains included) in requests and image URLs; title and chapter keys keep the manifest's host.
+* **Open browser** - the built-in browser on the source's site, for registration and sign-in.
+* **Account** - imports the account's lists into library categories: directly for Senkuro and MangaDex,
+  from an opened bookmarks page for every source.
+
+Extension hooks (all optional): manifest `domains` and `icon`; `linkToUrl(href)` returns the key of a title link;
+`accountScript()` returns the body of an async function that runs **in the signed-in site page** and returns
+`JSON.stringify({username, lists: [{name, items: [{url, title, cover_url}]}]})` or `{error}`. Because it sees
+the site session, only install extensions from repositories you trust.
+
+**Senkuro:** chapters, pages and *Latest* come from the queries the site itself uses; the older "tachiyomi"
+chapter endpoint serves a stale cache.

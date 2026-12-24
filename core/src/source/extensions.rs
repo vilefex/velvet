@@ -36,6 +36,11 @@ pub struct Manifest {
     pub declarative: Option<DeclarativeRules>,
     #[serde(default = "yes")]
     pub supports_latest: bool,
+    /// Alternative domains the user can switch to.
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 fn one() -> u32 {
@@ -108,6 +113,9 @@ impl ExtensionManager {
             base_url: m.base_url.clone(),
             kind: m.kind.clone(),
             supports_latest: m.supports_latest,
+            default_base_url: m.base_url.clone(),
+            domains: m.domains.clone(),
+            icon_url: m.icon.clone(),
         };
         match m.kind.as_str() {
             "declarative" => {

@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use tokio::runtime::Handle;
 
 use super::Source;
+use crate::domain::{self, Rewrite};
 use crate::error::{Result, VelvetError};
 use crate::filters::{Filter, FilterSelection};
 use crate::models::*;
@@ -24,6 +25,8 @@ pub struct Host {
     pub http: Arc<HttpClient>,
     pub handle: Handle,
     pub settings: Arc<Settings>,
+    /// Set when the user chose another domain for the source.
+    pub rewrite: Option<Rewrite>,
 }
 
 impl Host {
@@ -31,8 +34,19 @@ impl Host {
     /// response (`{"error": "..."}` on failure). Blocks the calling thread.
     pub fn fetch(&self, request_json: &str) -> String {
         let result: Result<String> = (|| {
-            let req: HttpRequest = serde_json::from_str(request_json)?;
-            let resp = self.handle.block_on(self.http.execute(req))?;
+            let mut req: HttpRequest = serde_json::from_str(request_json)?;
+            if let Some(rw) = &self.rewrite {
+                req.url = rw.forward(&req.url);
+                for (name, value) in req.headers.iter_mut() {
+                    if name.eq_ignore_ascii_case("origin") || name.eq_ignore_ascii_case("referer") {
+                        *value = rw.forward(value);
+                    }
+                }
+            }
+            let mut resp = self.handle.block_on(self.http.execute(req))?;
+            if let Some(rw) = &self.rewrite {
+                resp.url = rw.restore(&resp.url);
+            }
             Ok(serde_json::to_string(&resp)?)
         })();
         result.unwrap_or_else(|e| json!({ "error": e.to_string() }).to_string())
@@ -73,12 +87,18 @@ impl ScriptSource {
         }
     }
 
+    fn rewrite(&self) -> Option<Rewrite> {
+        let chosen = self.settings.get(&domain::setting_key(&self.info.id))?;
+        Rewrite::new(&self.info.default_base_url, &self.info.domains, &chosen)
+    }
+
     async fn invoke<T: DeserializeOwned + Send + 'static>(&self, method: &'static str, args: Value) -> Result<T> {
         let engine = self.engine.clone();
         let host = Host {
             http: self.http.clone(),
             handle: Handle::current(),
             settings: self.settings.clone(),
+            rewrite: self.rewrite(),
         };
         let raw = tokio::task::spawn_blocking(move || engine.call(method, &args, &host))
             .await
@@ -87,17 +107,50 @@ impl ScriptSource {
     }
 
     fn tag(&self, mut page: MangasPage) -> MangasPage {
+        let rw = self.rewrite();
         for m in &mut page.mangas {
             m.source_id = self.info.id.clone();
+            localize(rw.as_ref(), m);
         }
         page
+    }
+}
+
+/// Keeps the title's key on the manifest's host and loads its cover from the chosen one.
+fn localize(rw: Option<&Rewrite>, m: &mut MangaInfo) {
+    if let Some(rw) = rw {
+        m.url = rw.restore(&m.url);
+        m.cover_url = m.cover_url.take().map(|c| rw.forward(&c));
     }
 }
 
 #[async_trait]
 impl Source for ScriptSource {
     fn info(&self) -> SourceInfo {
-        self.info.clone()
+        let mut info = self.info.clone();
+        if let Some(rw) = self.rewrite() {
+            info.base_url = rw.forward(&info.base_url);
+        }
+        info
+    }
+
+    async fn account_script(&self) -> Result<Option<String>> {
+        Ok(self
+            .invoke::<Option<String>>("accountScript", Value::Null)
+            .await
+            .unwrap_or_default())
+    }
+
+    async fn resolve_links(&self, links: &[PageLink]) -> Result<Vec<ImportItem>> {
+        let mut items: Vec<ImportItem> = self.invoke("parseLinks", json!(links)).await?;
+        let rw = self.rewrite();
+        for item in &mut items {
+            if let Some(rw) = &rw {
+                item.url = rw.restore(&item.url);
+                item.cover_url = item.cover_url.take().map(|c| rw.forward(&c));
+            }
+        }
+        Ok(items)
     }
 
     async fn popular(&self, page: u32) -> Result<MangasPage> {
@@ -140,6 +193,7 @@ impl Source for ScriptSource {
     async fn details(&self, url: &str) -> Result<MangaInfo> {
         let mut m: MangaInfo = self.invoke("mangaDetails", json!(url)).await?;
         m.source_id = self.info.id.clone();
+        localize(self.rewrite().as_ref(), &mut m);
         if m.url.is_empty() {
             m.url = url.to_string();
         }
@@ -147,7 +201,13 @@ impl Source for ScriptSource {
     }
 
     async fn chapters(&self, url: &str) -> Result<Vec<ChapterInfo>> {
-        self.invoke("chapterList", json!(url)).await
+        let mut chapters: Vec<ChapterInfo> = self.invoke("chapterList", json!(url)).await?;
+        if let Some(rw) = self.rewrite() {
+            for c in &mut chapters {
+                c.url = rw.restore(&c.url);
+            }
+        }
+        Ok(chapters)
     }
 
     async fn pages(&self, chapter_url: &str) -> Result<Vec<PageInfo>> {
@@ -183,6 +243,9 @@ mod tests {
             base_url: "https://t.test".into(),
             kind: "js".into(),
             supports_latest: false,
+            default_base_url: "https://x.test".into(),
+            domains: Vec::new(),
+            icon_url: None,
         };
         ScriptSource::new(
             info,
@@ -242,5 +305,28 @@ mod tests {
         // a legacy extension still answers a filtered search (it ignores the unknown key)
         let page = legacy.search_filtered("x", 1, &[sel]).await.unwrap();
         assert_eq!(page.mangas[0].title, "legacy x");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn links_are_resolved_and_merged() {
+        let s = source(
+            "function linkToUrl(href) { var m = /\\/manga\\/([a-z]+)$/.exec(href); return m ? '/manga/' + m[1] : null; }",
+        );
+        let link = |href: &str, title: &str| PageLink {
+            href: href.into(),
+            title: title.into(),
+            cover_url: None,
+        };
+        let items = s
+            .resolve_links(&[
+                link("https://x.test/manga/abc", ""),
+                link("https://x.test/about", "About"),
+                link("https://x.test/manga/abc", "Abc"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].url.as_str(), items[0].title.as_str()), ("/manga/abc", "Abc"));
+        assert!(s.account_script().await.unwrap().is_none());
     }
 }

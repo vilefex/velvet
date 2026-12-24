@@ -20,6 +20,17 @@ final class BrowseViewController: UITableViewController {
         super.viewWillAppear(animated)
         sources = core.sources()
         tableView.reloadData()
+        loadIcons()
+    }
+
+    private func loadIcons() {
+        for source in sources {
+            Task { @MainActor [weak self] in
+                guard await SourceIcons.load(for: source), let self,
+                      let row = self.sources.firstIndex(where: { $0.id == source.id }) else { return }
+                self.tableView.reconfigureRows(at: [IndexPath(row: row, section: 0)])
+            }
+        }
     }
 
     @objc private func openExtensions() {
@@ -38,6 +49,7 @@ final class BrowseViewController: UITableViewController {
         var config = UIListContentConfiguration.subtitleCell()
         config.text = s.name
         config.secondaryText = "\(s.lang.uppercased()) · \(s.kind) · v\(s.version)"
+        config.setSourceIcon(s)
         cell.contentConfiguration = config
         cell.accessoryType = .disclosureIndicator
         return cell

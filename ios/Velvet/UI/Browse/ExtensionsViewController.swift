@@ -24,6 +24,11 @@ final class ExtensionsViewController: UITableViewController {
     private func reload() {
         installed = core.sources()
         tableView.reloadData()
+        for source in installed {
+            Task { @MainActor [weak self] in
+                if await SourceIcons.load(for: source) { self?.tableView.reloadData() }
+            }
+        }
     }
 
     private func addMenu() {
@@ -115,6 +120,7 @@ final class ExtensionsViewController: UITableViewController {
             let s = installed[indexPath.row]
             config.text = s.name
             config.secondaryText = "\(s.lang.uppercased()) · \(s.kind) · v\(s.version)"
+            config.setSourceIcon(s)
             cell.accessoryView = nil
         } else {
             let e = available[indexPath.row]
@@ -122,6 +128,7 @@ final class ExtensionsViewController: UITableViewController {
             config.text = e.name
             config.secondaryText = "\(e.lang.uppercased()) · v\(e.version)"
             let button = UIButton(type: .system)
+            if let current { config.setSourceIcon(current) }
             button.setTitle(current == nil ? "Install" : (current!.version < e.version ? "Update" : "Reinstall"), for: .normal)
             button.sizeToFit()
             button.addAction(UIAction { [weak self] _ in self?.install(manifestURL: e.manifestUrl) }, for: .touchUpInside)

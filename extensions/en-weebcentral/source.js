@@ -92,3 +92,9 @@ function pageList(chapterUrl) {
     return i.attrs.src;
   }).filter(Boolean);
 }
+
+// A title link picked from a page ("import from this page"); returns the title's key or null.
+function linkToUrl(href) {
+  var m = /^https?:\/\/[^\/]+\/series\/([A-Z0-9]+(?:\/[^\/?#]+)?)\/?(?:[?#].*)?$/i.exec(href);
+  return m ? BASE + "/series/" + m[1] : null;
+}

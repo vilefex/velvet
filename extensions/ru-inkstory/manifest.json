@@ -2,9 +2,11 @@
   "id": "ru.inkstory",
   "name": "InkStory",
   "lang": "ru",
-  "version": 4,
+  "version": 5,
   "base_url": "https://inkstory.net",
   "kind": "js",
   "entry": "source.js",
-  "supports_latest": true
+  "supports_latest": true,
+  "domains": ["inkstory.net"],
+  "icon": "https://inkstory.net/favicon.ico"
 }

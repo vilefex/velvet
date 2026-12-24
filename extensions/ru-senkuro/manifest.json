@@ -2,9 +2,11 @@
   "id": "ru.senkuro",
   "name": "Senkuro",
   "lang": "ru",
-  "version": 3,
+  "version": 4,
   "base_url": "https://senkuro.com",
   "kind": "js",
   "entry": "source.js",
-  "supports_latest": false
+  "supports_latest": true,
+  "domains": ["senkuro.com", "senkuro.me"],
+  "icon": "https://senkuro.com/apple-touch-icon.png"
 }

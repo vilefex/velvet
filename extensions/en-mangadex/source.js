@@ -111,3 +111,45 @@ function pageList(chapterId) {
   var ch = j.chapter;
   return (ch.data || []).map(function (f) { return j.baseUrl + "/data/" + ch.hash + "/" + f; });
 }
+
+// A title link picked from a page ("import from this page"); returns the title's key or null.
+function linkToUrl(href) {
+  var m = /\/title\/([0-9a-f]{8}-[0-9a-f-]{27})/i.exec(href);
+  return m ? m[1] : null;
+}
+
+// Runs inside the signed-in MangaDex page and returns the followed titles by reading status.
+function accountScript() {
+  return [
+    "const key = Object.keys(localStorage).find(k => k.startsWith('oidc.user:'));",
+    "const token = key && JSON.parse(localStorage.getItem(key)).access_token;",
+    "if (!token) return JSON.stringify({ error: 'Sign in to MangaDex first' });",
+    "async function api(path, auth) {",
+    "  const res = await fetch('https://api.mangadex.org' + path, auth ? { headers: { Authorization: 'Bearer ' + token } } : {});",
+    "  if (!res.ok) throw new Error('HTTP ' + res.status);",
+    "  return res.json();",
+    "}",
+    "const NAMES = { reading: 'Reading', on_hold: 'On hold', plan_to_read: 'Plan to read', dropped: 'Dropped', re_reading: 'Re-reading', completed: 'Completed' };",
+    "try {",
+    "  const me = await api('/user/me', true);",
+    "  const statuses = (await api('/manga/status', true)).statuses || {};",
+    "  const ids = Object.keys(statuses);",
+    "  const lists = {};",
+    "  for (let i = 0; i < ids.length; i += 100) {",
+    "    const q = ids.slice(i, i + 100).map(id => 'ids[]=' + id).join('&');",
+    "    const page = await api('/manga?limit=100&includes[]=cover_art&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic&' + q);",
+    "    for (const m of page.data) {",
+    "      const t = m.attributes.title;",
+    "      const cover = m.relationships.find(r => r.type === 'cover_art');",
+    "      const file = cover && cover.attributes && cover.attributes.fileName;",
+    "      const list = NAMES[statuses[m.id]] || 'MangaDex';",
+    "      (lists[list] = lists[list] || []).push({ url: m.id, title: t.en || Object.values(t)[0] || m.id,",
+    "        cover_url: file ? 'https://uploads.mangadex.org/covers/' + m.id + '/' + file + '.512.jpg' : null });",
+    "    }",
+    "  }",
+    "  return JSON.stringify({ username: me.data.attributes.username, lists: Object.keys(lists).map(name => ({ name, items: lists[name] })) });",
+    "} catch (e) {",
+    "  return JSON.stringify({ error: 'MangaDex: ' + e.message });",
+    "}"
+  ].join("\n");
+}

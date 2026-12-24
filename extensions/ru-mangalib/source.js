@@ -253,3 +253,11 @@ function pageList(chapterUrl) {
   var server = pickServer(imageServers(u.site), pages[0].url, u.site);
   return pages.map(function (p) { return server + p.url; });
 }
+
+// A title link picked from a page ("import from this page"); returns the title's key or null.
+function linkToUrl(href) {
+  var m = /^https?:\/\/([^\/]+)\/(?:ru\/)?(?:manga\/)?(\d+--[a-z0-9-]+)\/?(?:[?#].*)?$/i.exec(href);
+  if (!m) return null;
+  var site = /slashlib/.test(m[1]) ? 2 : /hentailib/.test(m[1]) ? 4 : 1;
+  return tag(site, m[2]);
+}

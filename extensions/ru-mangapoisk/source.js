@@ -134,3 +134,9 @@ function pageList(chapterUrl) {
   if (body.indexOf("text-error-500-400-token") >= 0) throw new Error("Лицензировано - глава удалена по требованию правообладателя");
   return velvet.select(body, "img.page-image").map(img).filter(Boolean);
 }
+
+// A title link picked from a page ("import from this page"); returns the title's key or null.
+function linkToUrl(href) {
+  var m = /^https?:\/\/[^\/]+(\/manga\/[a-z0-9_-]+)\/?(?:[?#].*)?$/i.exec(href);
+  return m ? m[1] : null;
+}

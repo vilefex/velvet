@@ -122,6 +122,44 @@ pub struct SourceInfo {
     /// `declarative`, `js` or `wasm`.
     pub kind: String,
     pub supports_latest: bool,
+    /// `base_url` from the manifest; `base_url` follows the domain the user chose.
+    pub default_base_url: String,
+    /// Mirrors offered in the source settings.
+    pub domains: Vec<String>,
+    /// Icon of the site, if the manifest names one.
+    pub icon_url: Option<String>,
+}
+
+/// A link collected from a page opened in the in-app browser.
+#[derive(Debug, Clone, Default, uniffi::Record, Serialize, Deserialize)]
+pub struct PageLink {
+    pub href: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+}
+
+/// A title of an account list, ready to be added to the library.
+#[derive(Debug, Clone, Default, uniffi::Record, Serialize, Deserialize)]
+pub struct ImportItem {
+    /// The source's own key of the title.
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct ImportSummary {
+    /// Titles newly added to the library.
+    pub added: u32,
+    /// Titles that were in the library already (they still get the list's category).
+    pub existing: u32,
+    pub lists: u32,
+    /// Account name, when the source reports it.
+    pub username: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

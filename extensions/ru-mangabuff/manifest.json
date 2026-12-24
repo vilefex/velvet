@@ -2,9 +2,10 @@
   "id": "ru.mangabuff",
   "name": "MangaBuff",
   "lang": "ru",
-  "version": 5,
+  "version": 6,
   "base_url": "https://mangabuff.ru",
   "kind": "js",
   "entry": "source.js",
-  "supports_latest": true
+  "supports_latest": true,
+  "domains": ["mangabuff.ru"]
 }

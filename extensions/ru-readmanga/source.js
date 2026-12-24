@@ -212,3 +212,11 @@ function pageList(chapterUrl) {
   }
   return pages;
 }
+
+// A title link picked from a page ("import from this page"); returns the title's key or null.
+var NOT_TITLES = /^\/(list|search|internal|private|user|users|forum|news|auth|login|register|registration|about|support|person|author|static|info|recommendations|top|random|collections?|tags?|genres?)$/i;
+function linkToUrl(href) {
+  var m = /^https?:\/\/([^\/]+)(\/[a-z0-9_]+(?:__[a-z0-9]+)?)\/?(?:[?#].*)?$/i.exec(href);
+  if (!m || NOT_TITLES.test(m[2]) || m[2].length < 4) return null;
+  return (/seimanga/.test(m[1]) ? SEI : "") + m[2];
+}

@@ -30,6 +30,20 @@ globalThis.velvet = {
   settings: {},
   adult: false
 };
+// Default importer: an extension only says which links are its titles (`linkToUrl`).
+globalThis.parseLinks = function (links) {
+  if (typeof globalThis.linkToUrl !== 'function') return [];
+  var byUrl = {}, out = [];
+  links.forEach(function (l) {
+    var url = globalThis.linkToUrl(l.href);
+    if (!url) return;
+    var item = Object.prototype.hasOwnProperty.call(byUrl, url) ? byUrl[url] : null;
+    if (!item) { item = byUrl[url] = { url: url, title: '', cover_url: null }; out.push(item); }
+    if (!item.title && l.title) item.title = l.title;
+    if (!item.cover_url && l.cover_url) item.cover_url = l.cover_url;
+  });
+  return out;
+};
 globalThis.__velvet_call = function (method, args) {
   var fn = globalThis[method];
   if (typeof fn !== 'function') throw new Error('extension does not implement ' + method);
@@ -137,6 +151,7 @@ mod tests {
             http: Arc::new(HttpClient::new(Duration::ZERO).unwrap()),
             handle: rt.handle().clone(),
             settings: Arc::new(crate::settings::Settings::default()),
+            rewrite: None,
         };
         (rt, host)
     }

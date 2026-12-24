@@ -27,6 +27,16 @@ pub trait Source: Send + Sync {
     async fn chapters(&self, url: &str) -> Result<Vec<ChapterInfo>>;
     async fn pages(&self, chapter_url: &str) -> Result<Vec<PageInfo>>;
 
+    /// JavaScript run in the signed-in site page that returns the account's lists.
+    async fn account_script(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Picks the titles of this source out of the links of a page.
+    async fn resolve_links(&self, _links: &[PageLink]) -> Result<Vec<ImportItem>> {
+        Ok(Vec::new())
+    }
+
     /// Filters the source offers in Browse. Sources written before filters existed have none.
     async fn filters(&self) -> Result<Vec<Filter>> {
         Ok(Vec::new())

@@ -4,7 +4,7 @@ import UIKit
 final class SourceViewController: CoverGridViewController, UISearchBarDelegate {
     private enum Mode: Int { case popular, latest }
 
-    private let source: SourceInfo
+    private var source: SourceInfo
     private var mode: Mode = .popular
     private var query = ""
     private var page: UInt32 = 1
@@ -34,15 +34,40 @@ final class SourceViewController: CoverGridViewController, UISearchBarDelegate {
         search.searchBar.placeholder = "Search \(source.name)"
         navigationItem.searchController = search
 
-        if source.supportsLatest {
-            let seg = UISegmentedControl(items: ["Popular", "Latest"])
-            seg.selectedSegmentIndex = 0
-            seg.addTarget(self, action: #selector(modeChanged(_:)), for: .valueChanged)
-            navigationItem.titleView = seg
-        }
+        setUpModeControl()
+        setUpBarButtons()
         selections = (try? core.savedFilters(sourceId: source.id)) ?? []
         loadFilters()
         reset()
+    }
+
+    /// Picks up what was changed in the source settings.
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        guard let fresh = core.sources().first(where: { $0.id == source.id }) else { return }
+        let changed = fresh.baseUrl != source.baseUrl
+        source = fresh
+        if changed { reset() }
+    }
+
+    private func setUpModeControl() {
+        guard source.supportsLatest else { return }
+        let seg = UISegmentedControl(items: ["Popular", "Latest"])
+        seg.selectedSegmentIndex = 0
+        seg.addTarget(self, action: #selector(modeChanged(_:)), for: .valueChanged)
+        navigationItem.titleView = seg
+    }
+
+    /// The gear sits in the top right corner, the filter button (if any) next to it.
+    private func setUpBarButtons() {
+        let gear = UIBarButtonItem(image: UIImage(systemName: "gearshape"), style: .plain,
+                                   target: self, action: #selector(openSettings))
+        gear.accessibilityLabel = "Source settings"
+        navigationItem.rightBarButtonItems = [gear] + [filterButton].compactMap { $0 }
+    }
+
+    @objc private func openSettings() {
+        navigationController?.pushViewController(SourceSettingsViewController(source: source), animated: true)
     }
 
     private func loadFilters() {
@@ -51,7 +76,7 @@ final class SourceViewController: CoverGridViewController, UISearchBarDelegate {
             guard !filters.isEmpty else { return }
             let button = UIBarButtonItem(image: nil, style: .plain, target: self, action: #selector(openFilters))
             filterButton = button
-            navigationItem.rightBarButtonItem = button
+            setUpBarButtons()
             updateFilterButton()
         }
     }
