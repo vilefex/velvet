@@ -1,4 +1,8 @@
-# Velvet
+<p align="center">
+  <img src="docs/icon.png" width="128" height="128" alt="Velvet app icon">
+</p>
+
+<h1 align="center">Velvet</h1>
 
 A manga reader for iOS in the spirit of Mihon: library, updates, history,
 categories, extensions, and a fast reader (paged LTR/RTL with zoom, webtoon with
