@@ -291,6 +291,14 @@ pub struct SyncReport {
     pub conflicts: Vec<String>,
 }
 
+/// Outcome of an edit applied to every tracker linked to a title.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct BulkSyncReport {
+    pub reports: Vec<SyncReport>,
+    /// `<service id>: <reason>` for every entry that could not be sent (it is retried later).
+    pub failed: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, uniffi::Record)]
 pub struct AutoLinkSummary {
     pub linked: u32,
@@ -332,6 +340,8 @@ pub struct TrackingManager {
     pending: Mutex<HashMap<String, PendingAuth>>,
     apps: RwLock<AppRegistry>,
     refresh_lock: tokio::sync::Mutex<()>,
+    /// Synchronisations run one at a time, so an older one cannot undo a newer edit.
+    sync_lock: tokio::sync::Mutex<()>,
 }
 
 fn session_key(account_id: i64) -> String {
@@ -368,6 +378,7 @@ impl TrackingManager {
             pending: Mutex::new(HashMap::new()),
             apps: RwLock::new(AppRegistry::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
+            sync_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -867,9 +878,43 @@ impl TrackingManager {
         let score = update.score.map(|s| s.clamp(0.0, 10.0)).unwrap_or(row.entry.score);
         self.db.set_entry_local(entry_id, status, score)?;
         if let Some(p) = update.progress {
-            self.db.mark_read_up_to(row.entry.manga_id, p.max(0.0).floor())?;
+            // Chapters are shared by all trackers of the title, so is the chosen progress.
+            self.db.set_title_progress(row.entry.manga_id, p.max(0.0).floor())?;
         }
-        self.sync_entry(entry_id, true).await
+        let report = self.sync_entry(entry_id, true).await;
+        if update.progress.is_some() {
+            for id in self.db.auto_sync_entries(row.entry.manga_id)? {
+                if id != entry_id {
+                    let _ = self.sync_entry(id, true).await;
+                }
+            }
+        }
+        report
+    }
+
+    /// Applies one edit to every tracker linked to the title and sends it. An empty update just
+    /// synchronises them all. One failing service does not stop the others.
+    pub async fn update_all(&self, manga_id: i64, update: TrackUpdate) -> Result<BulkSyncReport> {
+        let entries = self.db.entries_for_manga(manga_id)?;
+        for entry in &entries {
+            let status = update.status.unwrap_or(entry.status);
+            let score = update.score.map(|s| s.clamp(0.0, 10.0)).unwrap_or(entry.score);
+            self.db.set_entry_local(entry.id, status, score)?;
+        }
+        if let Some(p) = update.progress {
+            self.db.set_title_progress(manga_id, p.max(0.0).floor())?;
+        }
+        let mut result = BulkSyncReport {
+            reports: Vec::new(),
+            failed: Vec::new(),
+        };
+        for entry in entries {
+            match self.sync_entry(entry.id, true).await {
+                Ok(report) => result.reports.push(report),
+                Err(e) => result.failed.push(format!("{}: {e}", entry.service)),
+            }
+        }
+        Ok(result)
     }
 
     // -------------------------------------------------------------------- sync
@@ -877,7 +922,8 @@ impl TrackingManager {
     /// Two-way synchronisation of one entry.
     ///
     /// * progress: the highest value wins - a tracker that is ahead marks local chapters as read,
-    ///   local progress ahead is pushed; the tracker's progress is never lowered;
+    ///   local progress ahead is pushed; the tracker's progress is only lowered when the user
+    ///   chose a lower one (marked chapters unread or picked the number of chapters read);
     /// * status / score: three-way merge against the snapshot of the last sync. A change on one side
     ///   only is applied to the other; a change on both sides is a conflict resolved by
     ///   `tracking.conflict_policy` and reported in [`SyncReport::conflicts`].
@@ -886,6 +932,7 @@ impl TrackingManager {
     /// remote score. Failures other than rejected credentials leave the entry `dirty` so that it
     /// is retried by [`sync_pending`](Self::sync_pending).
     pub async fn sync_entry(&self, entry_id: i64, manual: bool) -> Result<SyncReport> {
+        let _guard = self.sync_lock.lock().await;
         let result = self.sync_inner(entry_id, manual).await;
         if let Err(e) = &result {
             if !matches!(e, VelvetError::NotFound(_)) {
@@ -896,10 +943,10 @@ impl TrackingManager {
     }
 
     async fn sync_inner(&self, entry_id: i64, manual: bool) -> Result<SyncReport> {
-        let row = self.db.entry_row(entry_id)?;
-        let e = &row.entry;
-        let account_id = e.account_id;
-        let rid = e.remote_id.clone();
+        let (account_id, rid) = {
+            let e = self.db.entry_row(entry_id)?.entry;
+            (e.account_id, e.remote_id)
+        };
         let remote = self
             .with_session(account_id, |t, s| {
                 let rid = rid.clone();
@@ -907,14 +954,22 @@ impl TrackingManager {
             })
             .await?;
 
+        // Read again: the user may have edited the entry while the tracker was answering.
+        let row = self.db.entry_row(entry_id)?;
+        let e = &row.entry;
+        let forced = row.progress_override;
+
         let prefer_local = self.settings.get(CONFLICT_POLICY_KEY).as_deref() == Some("local");
         let mut conflicts = Vec::new();
         let mut pulled = 0u32;
-        let mut progress = self.db.read_progress(e.manga_id)?;
+        let mut progress = match forced {
+            Some(p) => p,
+            None => self.db.read_progress(e.manga_id)?,
+        };
         let (mut status, mut score) = (e.status, e.score);
 
         if let Some(r) = &remote {
-            if r.progress > progress {
+            if forced.is_none() && r.progress > progress {
                 pulled = self.db.mark_read_up_to(e.manga_id, r.progress)?;
                 progress = r.progress;
             }
@@ -959,7 +1014,12 @@ impl TrackingManager {
 
         let needs_push = match &remote {
             None => true,
-            Some(r) => r.progress < progress || r.status != status || (r.score - score).abs() > 0.05,
+            Some(r) => {
+                r.progress < progress
+                    || forced.is_some_and(|p| r.progress.floor() != p.floor())
+                    || r.status != status
+                    || (r.score - score).abs() > 0.05
+            }
         };
         let update = EntryUpdate {
             status,
@@ -988,10 +1048,11 @@ impl TrackingManager {
             &final_remote.title,
             final_remote.total_chapters,
             final_remote.status,
-            final_remote.progress.max(progress),
+            forced.unwrap_or_else(|| final_remote.progress.max(progress)),
             final_remote.score,
             now_s(),
         )?;
+        self.db.finish_progress_override(entry_id, forced)?;
         Ok(SyncReport {
             entry: self.db.entry_row(entry_id)?.entry,
             pushed,

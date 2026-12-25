@@ -1042,3 +1042,124 @@ async fn anilist_and_myanimelist_register_an_application_for_the_signed_in_user(
         assert!(fx.mgr.begin_auth(id).unwrap().url.contains("client_id="), "{id}");
     }
 }
+
+#[tokio::test]
+async fn chosen_progress_cascades_and_lowers_the_tracker() {
+    // A MyAnimeList that remembers what was written to it.
+    let state = Arc::new(Mutex::new((20i64, "completed".to_string(), 0i64)));
+    let down = Arc::new(AtomicBool::new(false));
+    let (remote, offline) = (state.clone(), down.clone());
+    let server = serve(move |r| match (r.method.as_str(), r.path.split('?').next().unwrap()) {
+        (_, _) if offline.load(Ordering::SeqCst) => MockResponse::status(500, "offline"),
+        ("POST", "/mal/v1/oauth2/token") => {
+            MockResponse::json(json!({"access_token": "tok", "refresh_token": "ref", "expires_in": 3600}))
+        }
+        ("GET", "/mal-api/v2/users/@me") => MockResponse::json(json!({"id": 5, "name": "neo"})),
+        ("GET", "/mal-api/v2/manga/10") => {
+            let s = remote.lock().unwrap();
+            MockResponse::json(json!({"id": 10, "title": "Berserk", "num_chapters": 20,
+                "my_list_status": {"status": s.1, "num_chapters_read": s.0, "score": s.2, "is_rereading": false}}))
+        }
+        ("PUT", "/mal-api/v2/manga/10/my_list_status") => {
+            let mut s = remote.lock().unwrap();
+            for (k, v) in url::form_urlencoded::parse(r.body.as_bytes()) {
+                match k.as_ref() {
+                    "num_chapters_read" => s.0 = v.parse().unwrap(),
+                    "status" => s.1 = v.into_owned(),
+                    "score" => s.2 = v.parse().unwrap(),
+                    _ => {}
+                }
+            }
+            MockResponse::json(json!({}))
+        }
+        _ => MockResponse::status(500, "unexpected"),
+    })
+    .await;
+    let fx = fixture(&server);
+    let manga = manga_with_chapters(&fx.db, 20);
+    fx.mgr.set_client("myanimelist", "cid", "").unwrap();
+    let req = fx.mgr.begin_auth("myanimelist").unwrap();
+    let account = fx
+        .mgr
+        .complete_auth(
+            "myanimelist",
+            &format!("velvet://auth/myanimelist?code=abc&state={}", req.state),
+        )
+        .await
+        .unwrap();
+    let found = TrackSearchResult {
+        remote_id: "10".into(),
+        title: "Berserk".into(),
+        ..Default::default()
+    };
+    fx.mgr.bind(manga, account.id, found).await.unwrap();
+
+    let chapter = |n: f64| {
+        fx.db
+            .chapters(manga)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.number == n)
+            .unwrap()
+            .id
+    };
+    let read = || {
+        let mut v: Vec<i64> = fx
+            .db
+            .chapters(manga)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.read)
+            .map(|c| c.number as i64)
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(read(), (1..=20).collect::<Vec<_>>());
+
+    // "15 is unread" clears 15..20 and the tracker follows down instead of restoring them.
+    let changed = fx.db.mark_read_cascade(&[chapter(15.0)], false).unwrap();
+    assert_eq!(changed, vec![manga]);
+    fx.mgr.on_chapters_read(manga).await;
+    assert_eq!(read(), (1..=14).collect::<Vec<_>>());
+    assert_eq!(*state.lock().unwrap(), (14, "reading".to_string(), 0));
+
+    // "17 is read" marks everything before it.
+    fx.db.mark_read_cascade(&[chapter(17.0)], true).unwrap();
+    fx.mgr.on_chapters_read(manga).await;
+    assert_eq!(read(), (1..=17).collect::<Vec<_>>());
+    assert_eq!(state.lock().unwrap().0, 17);
+
+    // Status, score and chapters for all linked trackers at once.
+    let report = fx
+        .mgr
+        .update_all(
+            manga,
+            TrackUpdate {
+                status: Some(TrackStatus::OnHold),
+                score: Some(9.0),
+                progress: Some(5.0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(read(), (1..=5).collect::<Vec<_>>());
+    assert_eq!(*state.lock().unwrap(), (5, "on_hold".to_string(), 9));
+
+    // Lowered while offline: the choice survives and is sent later.
+    down.store(true, Ordering::SeqCst);
+    fx.db.mark_read_cascade(&[chapter(3.0)], false).unwrap();
+    fx.mgr.on_chapters_read(manga).await;
+    assert!(fx.mgr.entries(manga).unwrap()[0].dirty);
+    down.store(false, Ordering::SeqCst);
+    let id = fx.mgr.entries(manga).unwrap()[0].id;
+    fx.mgr.sync_entry(id, false).await.unwrap();
+    assert_eq!(state.lock().unwrap().0, 2);
+    assert_eq!(read(), vec![1, 2]);
+
+    // Afterwards a tracker that is ahead is imported again, as before.
+    state.lock().unwrap().0 = 8;
+    fx.mgr.sync_entry(id, true).await.unwrap();
+    assert_eq!(read(), (1..=8).collect::<Vec<_>>());
+}

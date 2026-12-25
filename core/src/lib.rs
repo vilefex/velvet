@@ -44,8 +44,8 @@ use secrets::{SecretStore, Vault};
 use settings::{Settings, ADULT_KEY};
 use source::extensions::ExtensionManager;
 use tracking::{
-    AuthRequest, AutoLinkSummary, SyncReport, TrackEntry, TrackSearchResult, TrackUpdate, TrackerAccount, TrackerApp,
-    TrackerInfo, TrackingManager,
+    AuthRequest, AutoLinkSummary, BulkSyncReport, SyncReport, TrackEntry, TrackSearchResult, TrackUpdate,
+    TrackerAccount, TrackerApp, TrackerInfo, TrackingManager,
 };
 
 uniffi::setup_scaffolding!();
@@ -380,16 +380,17 @@ impl VelvetCore {
     pub fn set_chapter_progress(&self, chapter_id: i64, last_page: u32, read: bool) -> Result<()> {
         self.db.set_progress(chapter_id, last_page, read, now_ms())?;
         if read {
-            self.track_read(vec![self.db.get_chapter(chapter_id)?.manga_id]);
+            let chapter = self.db.get_chapter(chapter_id)?;
+            self.db.raise_progress_override(chapter.manga_id, chapter.number)?;
+            self.track_read(vec![chapter.manga_id]);
         }
         Ok(())
     }
 
+    /// Marking a chapter read also marks all chapters before it; marking it unread also clears
+    /// all chapters after it. Linked trackers follow.
     pub fn mark_chapters_read(&self, chapter_ids: Vec<i64>, read: bool) -> Result<()> {
-        self.db.mark_read(&chapter_ids, read)?;
-        if read {
-            self.track_read(self.db.manga_of_chapters(&chapter_ids)?);
-        }
+        self.track_read(self.db.mark_read_cascade(&chapter_ids, read)?);
         Ok(())
     }
 
@@ -827,6 +828,10 @@ impl VelvetCore {
     }
 
     /// Manual two-way synchronisation of one entry.
+    pub async fn track_update_all(&self, manga_id: i64, update: TrackUpdate) -> Result<BulkSyncReport> {
+        self.tracking.update_all(manga_id, update).await
+    }
+
     pub async fn track_sync(&self, entry_id: i64) -> Result<SyncReport> {
         self.tracking.sync_entry(entry_id, true).await
     }

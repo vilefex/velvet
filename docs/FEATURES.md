@@ -42,10 +42,15 @@ matches, existing progress imported). The user never enters an application ID, s
 * **Linking** searches the service, imports the progress that already exists on the tracker (chapters up to it
   become read) and pushes local progress that is ahead. *Link library and import progress* (also run right after
   connecting) matches favourites whose title equals a search result exactly.
-* **Sync rules.** Progress: the highest value wins, a tracker's progress is never lowered. Status / score:
+* **Sync rules.** Progress: the highest value wins, a tracker's progress is lowered only when you choose so (see below). Status / score:
   three-way merge against the snapshot of the last sync; a change on one side is applied to the other, a change on
   both sides is reported as a conflict and resolved by `tracking.conflict_policy` (`remote` default, `local`).
   Reading a *plan to read* title starts it; reaching the known last chapter completes it.
+* **Chapters read.** Marking chapter 20 read also marks everything before it; marking chapter 15 unread also clears
+  everything after it. A lowered position is stored (`tracker_entry.progress_override`) until each tracker has it,
+  so a sync cannot bring the old marks back.
+* **All trackers at once.** The title's *Tracking* page sets chapters read, status and score for every linked
+  tracker; search results are shown as a cover grid.
 * **Automatic updates** run after chapters are marked as read. Failures (offline, server errors) leave the entry
   `dirty`; it is retried at launch, on returning to the foreground, when the network comes back (`NWPathMonitor`),
   after library updates and by the background task.
@@ -103,6 +108,6 @@ counted as failures.
 ## Database migrations
 
 `PRAGMA user_version` 4 adds `tracker_account` / `tracker_entry`, 5 adds `download` / `source_filter`, 6 adds
-`download.completed_at` and `tracker_account.last_error`.
+`download.completed_at` and `tracker_account.last_error`, 7 adds `tracker_entry.progress_override`.
 Existing databases are upgraded in place (`migrations_upgrade_a_v3_database_without_losing_data`,
 `v6_keeps_existing_downloads_and_accounts`).

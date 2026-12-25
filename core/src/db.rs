@@ -141,6 +141,11 @@ const MIGRATIONS: &[&str] = &[
     UPDATE download SET completed_at = updated_at WHERE state = 4;
     ALTER TABLE tracker_account ADD COLUMN last_error TEXT;
     "#,
+    // v7: progress chosen by the user that has to replace the tracker's value on the next sync
+    // (without it a lowered progress would be pulled straight back from the tracker).
+    r#"
+    ALTER TABLE tracker_entry ADD COLUMN progress_override REAL;
+    "#,
 ];
 
 /// Number of migrations, i.e. the `PRAGMA user_version` of an up-to-date database.
