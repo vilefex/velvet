@@ -32,11 +32,20 @@ final class WebVerifyViewController: UIViewController, WKNavigationDelegate, WKU
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         title = url.host
-        webView.frame = view.bounds
-        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        webView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(webView)
+        // The page sits *between* the navigation bar and the toolbar. Stretched under them, the bars cover
+        // the site's own fixed headers, bottom menus and sign-in buttons.
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: guide.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: guide.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+        ])
+        useOpaqueBars()
         navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in
             self?.dismiss(animated: true)
         })
@@ -50,6 +59,21 @@ final class WebVerifyViewController: UIViewController, WKNavigationDelegate, WKU
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         navigationController?.setToolbarHidden(false, animated: false)
+    }
+
+    /// Solid bars: nothing of the page shows (or seems to be hidden) behind them.
+    private func useOpaqueBars() {
+        let bar = UINavigationBarAppearance()
+        bar.configureWithOpaqueBackground()
+        navigationItem.standardAppearance = bar
+        navigationItem.scrollEdgeAppearance = bar
+        navigationItem.compactAppearance = bar
+
+        let toolbar = UIToolbarAppearance()
+        toolbar.configureWithOpaqueBackground()
+        navigationController?.toolbar.standardAppearance = toolbar
+        navigationController?.toolbar.scrollEdgeAppearance = toolbar
+        navigationController?.toolbar.compactAppearance = toolbar
     }
 
     private func setUpToolbar() {

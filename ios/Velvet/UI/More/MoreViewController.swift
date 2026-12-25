@@ -116,6 +116,7 @@ final class MoreViewController: UITableViewController {
             config.text = "Velvet"
             config.secondaryText = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             config.image = UIImage(systemName: "info.circle")
+            cell.accessoryType = .disclosureIndicator
         }
         cell.contentConfiguration = config
         return cell
@@ -158,7 +159,9 @@ final class MoreViewController: UITableViewController {
             try? core.clearImageCache()
             imagePipeline.dropMemoryCache()
             tableView.reloadData()
-        case .cacheSize, .about:
+        case .about:
+            navigationController?.pushViewController(AboutViewController(), animated: true)
+        case .cacheSize:
             break
         }
     }
