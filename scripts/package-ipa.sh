@@ -21,5 +21,5 @@ xcodebuild archive \
   | tee "$ROOT/build/xcodebuild-archive.log" | tail -n 25
 
 cp -R "$ARCHIVE/Products/Applications/Velvet.app" "$ROOT/build/ipa/Payload/"
-( cd "$ROOT/build/ipa" && zip -qry Velvet-unsigned.ipa Payload )
-echo "IPA: $ROOT/build/ipa/Velvet-unsigned.ipa"
+( cd "$ROOT/build/ipa" && zip -qry velvet.ipa Payload )
+echo "IPA: $ROOT/build/ipa/velvet.ipa"

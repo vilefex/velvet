@@ -1,25 +1,30 @@
-# Tracking, backups, downloads, filters, background updates
+<sub>[← README](../README.md) · [Features](FEATURES.md) · [Sources](SOURCES.md) · [Extensions](EXTENSIONS.md) · [Architecture](ARCHITECTURE.md) · [Tracker apps](TRACKER_APPS.md)</sub>
 
-## Tracking services
+# ✨ Features
+
+[Tracking](#-tracking-services) · [Backups](#-backups) · [Offline downloads](#-offline-downloads) ·
+[Browse filters](#-browse-filters) · [Background updates](#-background-library-updates) · [Database](#-database-migrations)
+
+## 🔄 Tracking services
 
 `core/src/tracking/` - one `Tracker` client per service plus a `TrackingManager`. UI: *More → Tracking*
 (`ios/Velvet/UI/Tracking/`).
 
 **Connecting is one tap.** *Tracking* lists the eight services with logo and state. Tapping a service that is not
-connected opens the service's own login page (`ASWebAuthenticationSession`); after signing in the callback
-`velvet://auth/<service>` returns to Velvet, the account is stored and the library is linked automatically (exact title
-matches, existing progress imported). The user never enters an application ID, secret or redirect URI.
+connected opens the service's own website in Velvet's in-app web view (`WKWebView`). OAuth services return through
+`velvet://auth/<service>`; then the account is stored and the library is linked automatically (exact title matches,
+existing progress imported). Velvet has no login form of its own and never sees a password.
 
-| Service | Sign-in | Where the application credentials live |
+| Service | Sign-in (in-app web view) | Application credentials |
 |---|---|---|
-| MangaBaka | browser, OAuth 2.0 code + PKCE (S256), refresh token | public client ID in the build |
-| MyAnimeList | browser, OAuth 2.0 code + PKCE (plain), refresh token | public client ID in the build (app type *other*, no secret) |
-| AniList | browser, OAuth 2.0 implicit grant (token in the URL fragment) | public client ID in the build |
-| Kitsu | username + password sent to Kitsu's token endpoint (no browser flow exists), refresh token | Kitsu's published public client |
-| MangaUpdates | username + password → session token (the API has no OAuth) | none |
-| Shikimori | browser, OAuth 2.0 code, refresh token | client ID in the build, **secret on the token broker** |
-| Bangumi | browser, OAuth 2.0 code, refresh token | client ID in the build, **secret on the token broker** |
-| Hikka | browser, request reference → token | client reference in the build, **secret on the token broker** |
+| MangaBaka | OAuth 2.0 code + PKCE (S256), refresh token | public client ID in the build |
+| MyAnimeList | OAuth 2.0 code + PKCE (plain), refresh token | public client ID in the build (app type *other*, no secret) |
+| AniList | OAuth 2.0 implicit grant (token in the URL fragment) | public client ID in the build |
+| Kitsu | sign in on kitsu.app, the site's session token is verified and taken over | none needed |
+| MangaUpdates | sign in on mangaupdates.com, the session JWT cookie is verified and taken over | none |
+| Shikimori | OAuth 2.0 code, refresh token | client ID in the build, **secret on the token broker** |
+| Bangumi | OAuth 2.0 code, refresh token | client ID in the build, **secret on the token broker** |
+| Hikka | request reference → token | client reference in the build, **secret on the token broker** |
 
 * **Application credentials** are Velvet's own, not the user's. Public client IDs are compiled into `Info.plist`
   from `ios/Config/TrackerApps.xcconfig` / CI secrets and handed to the core at launch
@@ -55,7 +60,7 @@ matches, existing progress imported). The user never enters an application ID, s
   `dirty`; it is retried at launch, on returning to the foreground, when the network comes back (`NWPathMonitor`),
   after library updates and by the background task.
 
-## Backups
+## 💾 Backups
 
 `.velvetbackup` = ZIP with `manifest.json` (format name, **format version**, counts, SHA-256 of `data.json` and of
 each offline page), `data.json` and optionally `downloads/<n>/NNNN.img`. Restore verifies the whole file, saves the
@@ -64,7 +69,7 @@ changes in one transaction (a failure changes nothing). *Merge* never removes an
 unread; *Replace* swaps library, categories, history and tracker links. Settings whose key looks like a token / secret /
 password are neither exported nor restored.
 
-## Offline downloads
+## ⬇️ Offline downloads
 
 `core/src/downloads.rs`, UI in `ios/Velvet/UI/Downloads/`. Pages go to
 `<Application Support>/Velvet/downloads/<manga>/<chapter>/NNNN.img` (excluded from iCloud backups, not touched by
@@ -92,12 +97,12 @@ table) drives one worker (one chapter at a time, four pages in parallel).
 * **Persistence.** Chapters that were downloaded stay in the database even if the source later drops them from its
   list (`sync_chapters` keeps them), and the cover copy is independent of the image cache.
 
-## Browse filters
+## 🔍 Browse filters
 
 See *Browse filters* in [EXTENSIONS.md](EXTENSIONS.md). Selections are saved per source (`source_filter` table),
 validated against the filters the source currently offers, and restored from backups.
 
-## Background library updates
+## 🌙 Background library updates
 
 `BackgroundUpdater.swift` registers a `BGAppRefreshTask` and a `BGProcessingTask` (network required), reschedules
 on every run and when the app enters the background, and runs the core's `updateLibrary()`. The core allows a
@@ -105,7 +110,7 @@ single update at a time (`Busy` otherwise), `cancelLibraryUpdate()` is called fr
 offline start is detected (`NWPathMonitor` before, `UpdateSummary.offline` after) so it is retried instead of
 counted as failures.
 
-## Database migrations
+## 🗄 Database migrations
 
 `PRAGMA user_version` 4 adds `tracker_account` / `tracker_entry`, 5 adds `download` / `source_filter`, 6 adds
 `download.completed_at` and `tracker_account.last_error`, 7 adds `tracker_entry.progress_override`.
