@@ -24,7 +24,7 @@ struct GitHubRelease: Decodable {
     let publishedAt: String?
     let assets: [Asset]
 
-    /// The installable build: CI attaches `Velvet-unsigned.ipa` next to simulator and framework archives.
+    /// The installable build: CI attaches `velvet.ipa` (unsigned) to every release.
     var ipa: Asset? {
         assets.first { $0.name.lowercased().hasSuffix(".ipa") }
     }

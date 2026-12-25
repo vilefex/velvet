@@ -7,7 +7,7 @@ final class ReleaseCheckTests: XCTestCase {
         {"tag_name":"\(tag)","name":null,"body":"\(body)","html_url":"https://example.com/\(tag)",
          "draft":\(draft),"prerelease":\(prerelease),"published_at":"2026-01-02T03:04:05Z",
          "assets":[{"name":"Velvet-simulator.app.zip","browser_download_url":"https://example.com/sim.zip","size":1},
-                   {"name":"Velvet-unsigned.ipa","browser_download_url":"https://example.com/app.ipa","size":2}]}
+                   {"name":"velvet.ipa","browser_download_url":"https://example.com/app.ipa","size":2}]}
         """
     }
 
@@ -25,7 +25,7 @@ final class ReleaseCheckTests: XCTestCase {
         let list = try decode([release("v0.3.0", draft: true), release("v0.2.0", prerelease: true),
                                release("v0.1.1"), release("v0.1.0")])
         XCTAssertEqual(GitHubRelease.latest(in: list)?.version, "0.1.1")
-        XCTAssertEqual(GitHubRelease.latest(in: list)?.ipa?.name, "Velvet-unsigned.ipa")
+        XCTAssertEqual(GitHubRelease.latest(in: list)?.ipa?.name, "velvet.ipa")
         XCTAssertNil(GitHubRelease.latest(in: []))
     }
 

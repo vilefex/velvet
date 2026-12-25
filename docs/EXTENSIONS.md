@@ -1,7 +1,17 @@
-# Writing Velvet extensions
+<sub>[← README](../README.md) · [Features](FEATURES.md) · [Sources](SOURCES.md) · [Extensions](EXTENSIONS.md) · [Architecture](ARCHITECTURE.md) · [Tracker apps](TRACKER_APPS.md)</sub>
+
+# 🧩 Writing Velvet extensions
 
 An extension is a **manifest** (JSON) plus, for `js` and `wasm`, an **entry** file.
-Install it in the app via *Browse → Extensions → +* using the manifest URL, or point
+## Contents
+
+[Repository](#repository) · [Manifest](#manifest) · [Declarative](#declarative) · [JavaScript](#javascript-quickjs) ·
+[WebAssembly](#webassembly) · [Translators](#translators-alt) · [Browser checks](#browser-checks-verifyurl) ·
+[Settings and 18+](#settings-and-18-content) · [Filters](#browse-filters)
+
+## Repository
+
+Install an extension in the app via *Browse → Extensions → +* using the manifest URL, or point
 the app at a repository `index.json`:
 
 ```json

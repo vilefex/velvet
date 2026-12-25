@@ -1,4 +1,6 @@
-# Registering Velvet's tracker applications
+<sub>[← README](../README.md) · [Features](FEATURES.md) · [Sources](SOURCES.md) · [Extensions](EXTENSIONS.md) · [Architecture](ARCHITECTURE.md) · [Tracker apps](TRACKER_APPS.md)</sub>
+
+# 🔑 Registering Velvet's tracker applications
 
 Every service signs the user in on **its own website**, shown in Velvet's in-app web view (`WKWebView`, no external
 browser, no Velvet-made form). OAuth services redirect to `velvet://auth/<service>` inside that web view; Kitsu and
@@ -16,6 +18,13 @@ registers one OAuth application per service once and builds the IDs into the app
   secrets are configured on the [token broker](../server/token-broker/README.md); the app only knows its URL
   (`VELVET_TOKEN_BROKER_URL`).
 
+> [!IMPORTANT]
+> `ci.yml` currently passes the tracker secrets only to the **simulator** build. The `velvet.ipa` attached to a
+> release is built by `scripts/package-ipa.sh` without them, so it behaves like a build without registered
+> applications.
+
+## Applications
+
 | Service | Register at | Notes | Build setting |
 |---|---|---|---|
 | MangaBaka | MangaBaka developer settings | public client, PKCE S256 | `MANGABAKA_CLIENT_ID` |
@@ -26,6 +35,8 @@ registers one OAuth application per service once and builds the IDs into the app
 | Hikka | hikka.io → client settings | secret → broker `HIKKA_CLIENT_SECRET` | `HIKKA_CLIENT_REFERENCE` |
 | Kitsu | – | no OAuth sign-in for apps: sign-in on kitsu.app in the in-app web view, the website's OAuth session is verified and taken over | – |
 | MangaUpdates | – | no OAuth: sign-in on mangaupdates.com in the in-app web view, the site's session JWT (cookie) is verified against `/v1/account/profile` and used as `Bearer` | – |
+
+## Builds without applications
 
 The settings are empty in the repository, so a build made without them still works. Every service can be connected
 without a registered application:
@@ -41,7 +52,11 @@ without a registered application:
 
 When a build does ship an application (`MANGABAKA_CLIENT_ID`, `HIKKA_CLIENT_REFERENCE`, …) the regular OAuth sign-in is
 used instead for that service.
-For a URL in an `.xcconfig` write the scheme as `https:/$()/broker.example.com` (`//` starts a comment there).
+
+## Notes
+
+> [!TIP]
+> For a URL in an `.xcconfig` write the scheme as `https:/$()/broker.example.com` (`//` starts a comment there).
 
 Developer override (tests, experiments): `TrackingManager::set_client` stores a client for a service in the secret
 store and takes precedence over the build's application; the app offers no UI for it.
